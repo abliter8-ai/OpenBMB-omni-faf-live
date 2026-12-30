@@ -510,12 +510,22 @@
 
   async function startAudio() {
     if (!navigator.mediaDevices?.getUserMedia) return;
+    let stream;
     try {
-      const ctx = ensureAudioContext();
-      const stream = await navigator.mediaDevices.getUserMedia({
+      stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
+    } catch (err) {
+      console.error("[faf live] getUserMedia failed:", err);
+      state.micMuted = true;
+      syncControlButtons();
+      showFloatingCaption(`Mic error: ${err?.name || "Permission denied"}`);
+      return;
+    }
+
+    try {
       state.micStream = stream;
+      const ctx = ensureAudioContext();
       if (ctx.state === "suspended") {
         await ctx.resume();
       }
@@ -608,10 +618,8 @@
         startSpeechRecognition();
       }
     } catch (err) {
-      console.error("[faf live] startAudio failed:", err);
-      state.micMuted = true;
-      syncControlButtons();
-      showFloatingCaption("Mic unavailable — check browser microphone permission");
+      console.error("[faf live] audio graph init failed:", err);
+      showFloatingCaption(`Audio init error: ${err?.name || err?.message || "unknown"}`);
     }
   }
 
@@ -762,14 +770,15 @@
 
   // ---------- Call lifecycle ----------
   async function startCall(initialMedia = "none") {
-    // Unlock WebAudio synchronously inside the tap/click gesture (required by iOS Safari)
-    ensureAudioContext();
     state.inCall = true;
     state.paused = false;
     state.micMuted = false;
     el.body.dataset.inCall = "true";
     el.idleRow.hidden = true;
     el.callRow.hidden = false;
+    // Request mic FIRST inside the synchronous tap gesture (before AudioContext & WS)
+    // so iOS WebKit enters PlayAndRecord cleanly without interrupting AudioContext.
+    const audioPromise = startAudio();
     await connectWs();
     wsSend({
       type: "session.start",
@@ -777,7 +786,7 @@
       duflex: state.duflex,
       video_enabled: initialMedia !== "none",
     });
-    await startAudio();
+    await audioPromise;
     if (initialMedia !== "none") {
       await startVideo(initialMedia);
     }
