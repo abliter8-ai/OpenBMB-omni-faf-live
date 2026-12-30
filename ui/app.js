@@ -38,6 +38,7 @@
     previewBtn: null,
     energy: 0,
     smoothEnergy: 0,
+    modeMix: 0, // 0 = blue/cyan/lavender live, 1 = violet thinking/tool
     playbackEnd: 0,
     activeSources: [],
     currentAssistantEl: null,
@@ -53,6 +54,7 @@
   const el = {
     body: document.body,
     statusPill: $("statusPill"),
+    statusText: $("statusText"),
     voiceBtn: $("voiceBtn"),
     voiceBtnLabel: $("voiceBtnLabel"),
     captionsBtn: $("captionsBtn"),
@@ -63,7 +65,8 @@
     vfDot: document.querySelector(".vf-dot"),
     flipCamBtn: $("flipCamBtn"),
     voiceStage: $("voiceStage"),
-    orbHalo: $("orbHalo"),
+    liveEmblem: $("liveEmblem"),
+    voiceBars: Array.from(document.querySelectorAll("#voiceBars .vbar")),
     stateHeadline: $("stateHeadline"),
     stateSub: $("stateSub"),
     floatingCaption: $("floatingCaption"),
@@ -74,6 +77,8 @@
     idleRow: $("idleRow"),
     callRow: $("callRow"),
     startBtn: $("startBtn"),
+    quickCamBtn: $("quickCamBtn"),
+    quickScreenBtn: $("quickScreenBtn"),
     camBtn: $("camBtn"),
     screenBtn: $("screenBtn"),
     micBtn: $("micBtn"),
@@ -84,6 +89,7 @@
     playIcon: $("playIcon"),
     endBtn: $("endBtn"),
     transcriptList: $("transcriptList"),
+    emptyTranscript: $("emptyTranscript"),
     chatForm: $("chatForm"),
     chatInput: $("chatInput"),
     voiceGrid: $("voiceGrid"),
@@ -114,8 +120,14 @@
   el.voiceBtn.addEventListener("click", () => openSheet("voiceSheet"));
   el.captionsBtn.addEventListener("click", () => openSheet("captionsSheet"));
   el.settingsBtn.addEventListener("click", () => openSheet("settingsSheet"));
+  el.statusPill.addEventListener("click", () => openSheet("settingsSheet"));
   document.querySelectorAll("[data-close]").forEach((btn) => {
     btn.addEventListener("click", () => closeSheet(btn.dataset.close));
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      ["captionsSheet", "voiceSheet", "settingsSheet"].forEach(closeSheet);
+    }
   });
 
   // ---------- State / UI sync ----------
@@ -123,11 +135,11 @@
     state.callState = next;
     el.body.dataset.state = next;
     const labels = {
-      idle: ["faf live", "Tap start to talk, or open your camera"],
-      listening: ["Listening…", state.micMuted ? "Mic muted — type in captions" : "Speak naturally or show something"],
-      thinking: ["Thinking…", "Reasoning over live context"],
-      tool_call: ["Running tool…", note || "Executing action"],
-      speaking: ["Speaking", "Interrupt anytime to barge in"],
+      idle: ["faf live", "Talk naturally, or show what you’re looking at"],
+      listening: ["Listening", state.micMuted ? "Mic muted — type in captions" : "Speak naturally or open your camera"],
+      thinking: ["Thinking", "Reasoning over live context"],
+      tool_call: ["Working", note || "Running tool"],
+      speaking: ["Speaking", "Interrupt anytime to jump in"],
     };
     const [h, s] = labels[next] || labels.idle;
     el.stateHeadline.textContent = state.paused ? "Paused" : h;
@@ -139,13 +151,13 @@
     if (st.backend_online) {
       el.statusPill.classList.add("is-online");
       const speed = st.telemetry?.last_tok_s ? ` · ${st.telemetry.last_tok_s} tok/s` : "";
-      el.statusPill.textContent = `${st.model_id || "faf-server"}${speed}`;
+      el.statusText.textContent = `${st.model_id || "faf-server"}${speed}`;
     } else {
       el.statusPill.classList.remove("is-online");
-      el.statusPill.textContent = "Preview mode";
+      el.statusText.textContent = "Standby";
     }
     el.telMode.textContent = st.mode || "preview";
-    el.telModel.textContent = st.model_id || "—";
+    el.telModel.textContent = st.model_id || "Waiting for model";
     if (st.telemetry) {
       el.telTtft.textContent = st.telemetry.last_ttft_ms != null ? `${st.telemetry.last_ttft_ms} ms` : "—";
       el.telToks.textContent = st.telemetry.last_tok_s != null ? `${st.telemetry.last_tok_s} tok/s` : "—";
@@ -162,6 +174,7 @@
   }
 
   function appendTranscript(cls, text) {
+    if (el.emptyTranscript) el.emptyTranscript.hidden = true;
     const div = document.createElement("div");
     div.className = `msg ${cls}`;
     div.textContent = text;
@@ -205,7 +218,7 @@
       const r = await fetch("/api/voices");
       const data = await r.json();
       state.voices = data.voices || [];
-      el.voiceCountLabel.textContent = `(${state.voices.length})`;
+      el.voiceCountLabel.textContent = String(state.voices.length);
       if (!state.voices.some((v) => v.id === state.voiceId) && state.voices.length) {
         state.voiceId = state.voices[0].id;
       }
@@ -657,7 +670,7 @@
   }
 
   // ---------- Call lifecycle ----------
-  async function startCall() {
+  async function startCall(initialMedia = "none") {
     state.inCall = true;
     state.paused = false;
     el.body.dataset.inCall = "true";
@@ -668,9 +681,12 @@
       type: "session.start",
       voice_id: state.voiceId,
       duflex: state.duflex,
-      video_enabled: state.mediaMode !== "none",
+      video_enabled: initialMedia !== "none",
     });
     await startAudio();
+    if (initialMedia !== "none") {
+      await startVideo(initialMedia);
+    }
     setCallState("listening");
     syncControlButtons();
   }
@@ -689,7 +705,9 @@
     syncControlButtons();
   }
 
-  el.startBtn.addEventListener("click", startCall);
+  el.startBtn.addEventListener("click", () => startCall("none"));
+  el.quickCamBtn.addEventListener("click", () => startCall("camera"));
+  el.quickScreenBtn.addEventListener("click", () => startCall("screen"));
   el.endBtn.addEventListener("click", endCall);
   el.camBtn.addEventListener("click", () => {
     if (state.mediaMode === "camera") stopVideo();
@@ -720,127 +738,244 @@
     const text = el.chatInput.value.trim();
     if (!text) return;
     el.chatInput.value = "";
-    if (!state.inCall) await startCall();
+    if (!state.inCall) await startCall("none");
     wsSend({ type: "user.utterance", text, has_frame: state.mediaMode !== "none" });
   });
 
-  // ---------- 60 fps Gemini Live Aurora Wave Renderer ----------
-  const ctx = el.aurora.getContext("2d");
+  // ---------- Full-Bleed WebGL Volumetric Gemini Live Aurora Shader ----------
   const freqBins = new Uint8Array(64);
-  let t = 0;
+  let gl = null;
+  let glProg = null;
+  let uTime, uRes, uEnergy, uThink;
+  let ctx2d = null;
+
+  function initAuroraRenderer() {
+    gl = el.aurora.getContext("webgl", { alpha: true, antialias: false, premultipliedAlpha: true });
+    if (gl) {
+      const vsSrc = `
+        attribute vec2 aPos;
+        varying vec2 vUv;
+        void main() {
+          vUv = aPos * 0.5 + 0.5;
+          gl_Position = vec4(aPos, 0.0, 1.0);
+        }
+      `;
+      const fsSrc = `
+        precision highp float;
+        varying vec2 vUv;
+        uniform float uTime;
+        uniform vec2 uRes;
+        uniform float uEnergy;
+        uniform float uThink;
+
+        float wave(float x, float freq, float speed, float phase) {
+          return sin(x * freq + uTime * speed + phase);
+        }
+
+        void main() {
+          vec2 uv = vUv;
+          float aspect = uRes.x / max(uRes.y, 1.0);
+          float x = uv.x;
+          float y = uv.y; // 0 at bottom, 1 at top
+
+          // Smooth silk horizon profile along bottom edge
+          float e = uEnergy;
+          float w1 = wave(x, 3.1, 0.72, 0.4) * (0.045 + e * 0.06);
+          float w2 = wave(x, 6.2, -0.95, 2.1) * (0.022 + e * 0.036);
+          float w3 = wave(x, 10.5, 1.35, 4.0) * (0.010 + e * 0.020);
+          float horizon = 0.085 + e * 0.125 + w1 + w2 + w3;
+
+          // Broad atmospheric bloom rising smoothly up the dark canvas
+          float dBroad = max(0.0, y - horizon * 0.65);
+          float broad = exp(-dBroad * (4.1 - e * 1.15)) * (0.58 + e * 0.34);
+
+          // Core silky ribbon along bottom edge
+          float dCore = abs(y - (horizon * 0.58));
+          float core = exp(-dCore * dCore * (85.0 - e * 24.0)) * (0.72 + e * 0.32);
+
+          // Luminous pearlescent silk crest (matches Gemini Live white-cyan highlight)
+          float crestH = horizon * 0.62 + wave(x, 4.4, 1.15, 1.3) * (0.018 + e * 0.025);
+          float dCrest = abs(y - crestH);
+          float crest = exp(-dCrest * dCrest * (260.0 - e * 70.0)) * (0.42 + e * 0.45);
+
+          // Secondary soft lavender ribbon sweeping from the right
+          float rightFlow = smoothstep(0.28, 0.96, x + 0.12 * sin(uTime * 0.45));
+          float dRight = abs(y - (horizon * 0.74 + 0.025 * sin(x * 5.0 - uTime * 0.9)));
+          float rightRibbon = exp(-dRight * dRight * 140.0) * rightFlow * (0.48 + e * 0.3);
+
+          // Left-to-right Gemini Live spectral gradient: royal cobalt -> electric cyan -> periwinkle -> lavender
+          vec3 cBlue   = vec3(0.07, 0.39, 1.00);
+          vec3 cCyan   = vec3(0.28, 0.78, 1.00);
+          vec3 cViolet = vec3(0.64, 0.49, 1.00);
+          vec3 cLilac  = vec3(0.84, 0.74, 1.00);
+
+          float shift = 0.07 * sin(uTime * 0.35);
+          vec3 liveCol = mix(cBlue, cCyan, smoothstep(0.02, 0.42, x + shift));
+          liveCol = mix(liveCol, cViolet, smoothstep(0.40, 0.78, x + shift));
+          liveCol = mix(liveCol, cLilac, smoothstep(0.72, 1.00, x + shift));
+
+          // Thinking / tool-call palette leans deeper indigo -> violet -> sky
+          vec3 thinkCol = mix(vec3(0.32, 0.22, 0.96), vec3(0.72, 0.50, 1.00), smoothstep(0.0, 0.55, x));
+          thinkCol = mix(thinkCol, vec3(0.32, 0.76, 1.00), smoothstep(0.55, 1.0, x));
+
+          vec3 baseCol = mix(liveCol, thinkCol, uThink);
+
+          // Compose volumetric light with luminous white silk crest
+          vec3 col = baseCol * (broad * 0.68 + core * 0.95);
+          col += mix(cViolet, cLilac, 0.55) * rightRibbon * 0.55;
+          col += vec3(0.88, 0.95, 1.00) * crest * (0.55 + 0.35 * sin(x * 3.5 + uTime * 0.8));
+
+          // Ultra-soft fade near top half so stage stays obsidian black
+          float topFade = 1.0 - smoothstep(0.36, 0.78, y);
+          col *= topFade;
+
+          // Gentle bottom edge boost for seamless full-bleed glow
+          float floorGlow = exp(-y * 12.0) * (0.28 + e * 0.18);
+          col += baseCol * floorGlow;
+
+          float alpha = clamp(max(max(col.r, col.g), col.b) * 1.15, 0.0, 1.0);
+          gl_FragColor = vec4(col, alpha);
+        }
+      `;
+
+      const compile = (type, src) => {
+        const sh = gl.createShader(type);
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        return gl.getShaderParameter(sh, gl.COMPILE_STATUS) ? sh : null;
+      };
+      const vs = compile(gl.VERTEX_SHADER, vsSrc);
+      const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+      if (vs && fs) {
+        glProg = gl.createProgram();
+        gl.attachShader(glProg, vs);
+        gl.attachShader(glProg, fs);
+        gl.linkProgram(glProg);
+        if (gl.getProgramParameter(glProg, gl.LINK_STATUS)) {
+          gl.useProgram(glProg);
+          const buf = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+          const loc = gl.getAttribLocation(glProg, "aPos");
+          gl.enableVertexAttribArray(loc);
+          gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+          uTime = gl.getUniformLocation(glProg, "uTime");
+          uRes = gl.getUniformLocation(glProg, "uRes");
+          uEnergy = gl.getUniformLocation(glProg, "uEnergy");
+          uThink = gl.getUniformLocation(glProg, "uThink");
+        } else {
+          gl = null;
+        }
+      } else {
+        gl = null;
+      }
+    }
+    if (!gl) {
+      ctx2d = el.aurora.getContext("2d");
+    }
+  }
 
   function resizeAurora() {
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const w = el.aurora.clientWidth || window.innerWidth;
-    const h = el.aurora.clientHeight || 220;
+    const dpr = Math.min(1.75, window.devicePixelRatio || 1);
+    const w = window.innerWidth;
+    const h = window.innerHeight;
     el.aurora.width = Math.round(w * dpr);
     el.aurora.height = Math.round(h * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (gl) {
+      gl.viewport(0, 0, el.aurora.width, el.aurora.height);
+    } else if (ctx2d) {
+      ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
   }
+
+  initAuroraRenderer();
   window.addEventListener("resize", resizeAurora);
   resizeAurora();
 
-  function drawAurora() {
-    t += 0.022;
-    let target = 0.08;
+  let startTs = performance.now();
+  const barWeights = [0.58, 0.92, 1.0, 0.86, 0.54];
+  const barPhases = [0.0, 1.1, 2.2, 3.4, 4.5];
+
+  function renderFrame(now) {
+    const t = (now - startTs) * 0.001;
+    let target = 0.09;
+
     if (state.inCall && !state.paused) {
       if (state.analyser && !state.micMuted) {
         state.analyser.getByteFrequencyData(freqBins);
         let sum = 0;
         for (let i = 0; i < 24; i++) sum += freqBins[i];
-        target = Math.max(target, Math.min(1, sum / (24 * 125)));
+        target = Math.max(target, Math.min(1, sum / (24 * 120)));
       }
       target = Math.max(target, state.energy);
       if (state.callState === "speaking") {
-        target = Math.max(target, 0.48 + 0.28 * Math.sin(t * 4.2) * Math.sin(t * 2.1));
+        target = Math.max(target, 0.52 + 0.28 * Math.sin(t * 5.2) * Math.sin(t * 2.4));
       } else if (state.callState === "thinking" || state.callState === "tool_call") {
-        target = Math.max(target, 0.34 + 0.16 * Math.sin(t * 3.1));
+        target = Math.max(target, 0.36 + 0.14 * Math.sin(t * 3.4));
       } else if (state.callState === "listening") {
-        target = Math.max(target, 0.16 + 0.06 * Math.sin(t * 1.9));
+        target = Math.max(target, 0.18 + 0.06 * Math.sin(t * 2.1));
       }
     } else {
-      target = 0.11 + 0.04 * Math.sin(t * 1.1);
+      target = 0.14 + 0.045 * Math.sin(t * 1.15);
     }
-    state.smoothEnergy += (target - state.smoothEnergy) * 0.14;
+
+    state.smoothEnergy += (target - state.smoothEnergy) * 0.12;
     const E = state.smoothEnergy;
 
-    el.orbHalo.style.setProperty("--orb-scale", (0.94 + E * 0.36).toFixed(3));
+    const wantThink = (state.callState === "thinking" || state.callState === "tool_call") ? 1 : 0;
+    state.modeMix += (wantThink - state.modeMix) * 0.07;
+
+    // Drive center voice bars + glow + mic ring
+    el.liveEmblem.style.setProperty("--energy", E.toFixed(3));
     el.micBtn.style.setProperty("--mic-ring", (state.micMuted ? 0 : E * 14).toFixed(1));
-
-    const W = el.aurora.clientWidth || window.innerWidth;
-    const H = el.aurora.clientHeight || 220;
-    ctx.clearRect(0, 0, W, H);
-
-    const isThink = state.callState === "thinking" || state.callState === "tool_call";
-    const grad = ctx.createLinearGradient(0, 0, W, 0);
-    if (isThink) {
-      grad.addColorStop(0.0, "rgba(118, 75, 255, 0.85)");
-      grad.addColorStop(0.42, "rgba(166, 130, 255, 0.92)");
-      grad.addColorStop(0.75, "rgba(82, 193, 255, 0.86)");
-      grad.addColorStop(1.0, "rgba(155, 118, 255, 0.8)");
-    } else {
-      grad.addColorStop(0.0, "rgba(18, 102, 255, 0.92)");
-      grad.addColorStop(0.32, "rgba(82, 193, 255, 0.95)");
-      grad.addColorStop(0.66, "rgba(164, 130, 255, 0.92)");
-      grad.addColorStop(1.0, "rgba(128, 86, 255, 0.85)");
+    for (let i = 0; i < el.voiceBars.length; i++) {
+      const bar = el.voiceBars[i];
+      const w = barWeights[i];
+      const osc = 0.5 + 0.5 * Math.sin(t * (state.inCall ? 4.4 : 2.1) + barPhases[i]);
+      const hPx = 10 + w * (10 + E * 34) * (0.48 + 0.52 * osc);
+      bar.style.height = `${hPx.toFixed(1)}px`;
+      bar.style.opacity = (0.55 + 0.45 * osc * (0.5 + E * 0.5)).toFixed(2);
     }
 
-    const baseLift = 26 + E * 74;
-    ctx.save();
-    ctx.filter = `blur(${26 + E * 12}px)`;
-    ctx.globalAlpha = 0.38 + E * 0.56;
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.moveTo(-40, H + 40);
-    const steps = 32;
-    for (let i = 0; i <= steps; i++) {
-      const x = (i / steps) * (W + 80) - 40;
-      const u = i / steps;
-      const wave =
-        Math.sin(u * 5.2 + t * 1.6) * (16 + E * 28) +
-        Math.cos(u * 9.0 - t * 2.3) * (8 + E * 18);
-      const arch = Math.sin(u * Math.PI) * (20 + E * 34);
-      const y = H - (baseLift + arch + wave);
-      ctx.lineTo(x, y);
-    }
-    ctx.lineTo(W + 40, H + 40);
-    ctx.closePath();
-    ctx.fill();
+    if (gl && glProg) {
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.uniform1f(uTime, t);
+      gl.uniform2f(uRes, el.aurora.width, el.aurora.height);
+      gl.uniform1f(uEnergy, E);
+      gl.uniform1f(uThink, state.modeMix);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    } else if (ctx2d) {
+      const W = window.innerWidth;
+      const H = window.innerHeight;
+      ctx2d.clearRect(0, 0, W, H);
+      const g1 = ctx2d.createRadialGradient(W * 0.22, H * 1.02, 10, W * 0.22, H * 0.96, W * 0.55);
+      g1.addColorStop(0, `rgba(30, 120, 255, ${(0.55 + E * 0.35).toFixed(2)})`);
+      g1.addColorStop(0.5, `rgba(88, 204, 255, ${(0.24 + E * 0.2).toFixed(2)})`);
+      g1.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx2d.fillStyle = g1;
+      ctx2d.fillRect(0, H * 0.45, W, H * 0.55);
 
-    // Soft white luminous crest core (matching screenshot glow)
-    ctx.filter = "blur(18px)";
-    ctx.globalAlpha = 0.25 + E * 0.45;
-    ctx.fillStyle = "rgba(235, 246, 255, 0.85)";
-    ctx.beginPath();
-    ctx.moveTo(W * 0.1, H + 20);
-    for (let i = 0; i <= 20; i++) {
-      const u = i / 20;
-      const x = W * (0.1 + 0.8 * u);
-      const y = H - (baseLift * 0.55 + Math.sin(u * Math.PI) * (18 + E * 26) + Math.sin(u * 7 + t * 2.1) * (6 + E * 10));
-      ctx.lineTo(x, y);
+      const g2 = ctx2d.createRadialGradient(W * 0.82, H * 1.02, 10, W * 0.82, H * 0.94, W * 0.52);
+      g2.addColorStop(0, `rgba(175, 140, 255, ${(0.55 + E * 0.35).toFixed(2)})`);
+      g2.addColorStop(0.5, `rgba(110, 95, 255, ${(0.2 + E * 0.18).toFixed(2)})`);
+      g2.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx2d.fillStyle = g2;
+      ctx2d.fillRect(0, H * 0.45, W, H * 0.55);
     }
-    ctx.lineTo(W * 0.9, H + 20);
-    ctx.closePath();
-    ctx.fill();
-    ctx.restore();
 
-    requestAnimationFrame(drawAurora);
+    requestAnimationFrame(renderFrame);
   }
-  requestAnimationFrame(drawAurora);
+  requestAnimationFrame(renderFrame);
 
-  // ---------- Boot ----------
-  async function boot() {
-    await loadVoices();
+  // ---------- Bootstrap ----------
+  async function pollStatus() {
     try {
       const r = await fetch("/api/status");
-      updateStatusUI(await r.json());
+      if (r.ok) updateStatusUI(await r.json());
     } catch (_) {}
-    setInterval(async () => {
-      try {
-        const r = await fetch("/api/status");
-        updateStatusUI(await r.json());
-      } catch (_) {}
-    }, 10000);
   }
-  boot();
+  loadVoices();
+  pollStatus();
+  setInterval(pollStatus, 8000);
 })();
