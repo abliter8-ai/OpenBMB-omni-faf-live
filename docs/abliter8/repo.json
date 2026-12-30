@@ -1,0 +1,123 @@
+{
+  "version": 2,
+  "repo": "abliter8-ai/OpenBMB-omni-faf-live",
+  "revision": "be0af79811ca8f3d66a03e975d9f5ab895eebd4c",
+  "reviewed_on": "2026-12-30",
+  "title": "OpenBMB-omni-faf-live",
+  "type": "full-duplex omni-modal browser UI and voice sidecar",
+  "description": "Live full-duplex voice and 1 FPS camera UI for MiniCPM-o 5.5 running natively in C++/HIP on Cheblan/faf.",
+  "hero": {
+    "display": "faf live",
+    "subtitle": "MiniCPM-o 5.5  /  Full-Duplex",
+    "platform": "AMD Strix Halo  /  ROCm",
+    "platform_icon": "platform.amd",
+    "split": [
+      {
+        "name": "HIP",
+        "verb": "Runs 5 models",
+        "caption": "LLM, vision, audio, TTS, vocoder"
+      },
+      {
+        "name": "UI",
+        "verb": "Streams live",
+        "caption": "Voice, 1 FPS camera, 16 voices"
+      }
+    ],
+    "alt": "faf live on AMD Strix Halo ROCm. Cheblan/faf runs all five MiniCPM-o 5.5 neural networks natively in C++/HIP while faf live streams full-duplex voice and 1 FPS camera in the browser."
+  },
+  "purpose": "Run **`openbmb/MiniCPM-o-5_5`** (35B-A3B omni-modal) as a live, low-latency voice and camera call in any mobile or desktop browser over Tailscale HTTPS, backed by **`Cheblan/faf`** on AMD Strix Halo.",
+  "limitations": "Each duplex cycle processes 1.0-second audio units and 1 FPS video frames. The native HIP bridge currently targets AMD Strix Halo (`gfx1151`, ROCm) and requires the companion `faf_omni_bridge` binary from `Cheblan/faf`.",
+  "support": [
+    {
+      "system": "AMD Strix Halo (gfx1151) \u00b7 Linux \u00b7 ROCm",
+      "status": "Tested by the project",
+      "source": "https://github.com/abliter8-ai/OpenBMB-omni-faf-live/tree/be0af79811ca8f3d66a03e975d9f5ab895eebd4c"
+    }
+  ],
+  "checks": [
+    {
+      "requires": "Python 3.12+ with FastAPI/uvicorn for protocol smoke mode (no GPU required), or ROCm container with `faf_omni_bridge` on `:8736` for live duplex.",
+      "command": "python3 -m sidecar.server --backend mock --port 8765",
+      "expected": "Server starts on `127.0.0.1:8765` and serves `/` (`faf live` UI) plus `/api/status`.",
+      "status": "Verified on Strix Halo.",
+      "source": "https://github.com/abliter8-ai/OpenBMB-omni-faf-live/blob/be0af79811ca8f3d66a03e975d9f5ab895eebd4c/sidecar/server.py"
+    }
+  ],
+  "engine": "Cheblan/faf (feat/qwen35moe, 0 spills across 2,788 kernels)",
+  "upstream": "https://github.com/Cheblan/faf",
+  "hardware": {
+    "platform": "AMD Ryzen AI Max+ 395 (Strix Halo gfx1151)",
+    "memory_gb": 128,
+    "os": "Fedora Linux \u00b7 ROCm"
+  },
+  "charts": {
+    "results": {
+      "type": "bars",
+      "title": "1-Second Duplex Latency (ms)",
+      "caption": "AMD Strix Halo (gfx1151) \u00b7 1,000 ms real-time budget \u00b7 Lower is better",
+      "alt": "All five neural networks ported to native HIP with Split-KV attention and GPU Flow prompt caching keep every 1-second voice and camera duplex tick between 588 and 697 ms, down from 856 to 1,097 ms.",
+      "method": "Measured live end-to-end across 10-12 second continuous monologues on AMD Strix Halo (gfx1151) through /ws/live. Lower is better; every speaking tick must finish under 1,000 ms to avoid playback underruns.",
+      "source": "https://github.com/abliter8-ai/OpenBMB-omni-faf-live/tree/be0af79811ca8f3d66a03e975d9f5ab895eebd4c",
+      "source_label": "Live Strix Halo duplex telemetry",
+      "takeaway": "Every speaking tick now finishes with 300-412 ms of headroom under the 1,000 ms real-time budget, and the 310 ms new-turn setup stall is gone.",
+      "unit": "ms",
+      "places": 0,
+      "better": "lower",
+      "row_title": "Stage / Workload",
+      "series": [
+        {
+          "key": "native_hip",
+          "label": "Native HIP"
+        },
+        {
+          "key": "baseline",
+          "label": "PyTorch hybrid"
+        }
+      ],
+      "columns": [
+        {
+          "key": "note",
+          "label": "Key change"
+        }
+      ],
+      "rows": [
+        {
+          "label": "Camera + voice (peak tick)",
+          "native_hip": 697,
+          "baseline": 1097,
+          "note": "Zero 1s budget overruns"
+        },
+        {
+          "label": "Camera + voice (typical)",
+          "native_hip": 642,
+          "baseline": 969,
+          "note": "300-412 ms headroom"
+        },
+        {
+          "label": "Voice-only (typical)",
+          "native_hip": 589,
+          "baseline": 856,
+          "note": "508-670 ms range"
+        },
+        {
+          "label": "Token2Wav first chunk",
+          "native_hip": 164,
+          "baseline": 470,
+          "note": "1 ms GPU prompt snapshot"
+        },
+        {
+          "label": "TTS 26-tok chunk (t=10 s)",
+          "native_hip": 77,
+          "baseline": 229,
+          "note": "8-wave Split-KV + fused loop"
+        },
+        {
+          "label": "Whisper audio (t=10 s)",
+          "native_hip": 30,
+          "baseline": 58,
+          "note": "8-wave Split-KV attention"
+        }
+      ]
+    }
+  }
+}
