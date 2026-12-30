@@ -279,6 +279,13 @@ def create_app(
         except WebSocketDisconnect:
             return
 
+    # Mount faf live browser UI & duplex WS bridge (shares voices_dir & cache_dir)
+    ui_dir = Path(__file__).resolve().parent.parent / "ui"
+    if ui_dir.is_dir():
+        from sidecar.live import mount_faf_live
+
+        mount_faf_live(app, voices_dir, cache_dir, ui_dir, vocoder_backend_name=backend.name)
+
     return app
 
 

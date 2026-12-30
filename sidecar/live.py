@@ -1,0 +1,576 @@
+"""
+faf live — Tailscale-accessible Gemini-Live-style browser UI and duplex WS bridge.
+
+Mounted directly onto the openbmb-omni-faf-voicesidecar FastAPI app so voice selection,
+16 starter WAV previews, custom voice uploads, and pre-baked prompt caches live in one
+process with zero duplicated configuration.
+
+Progressive modes (detected live against FAF_SERVER_URL):
+  - "realtime":    faf-server exposes /v1/realtime (Phases 3-4 full-duplex audio/video)
+  - "chat_bridge": faf-server serves /v1/chat/completions (Phase 1 live streaming text + tools)
+  - "preview":     faf-server offline (camera/screen preview, aurora mic, 16-voice audition work)
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import re
+import time
+import urllib.parse
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+VOICE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$")
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+
+VOICE_META: dict[str, tuple[str, str]] = {
+    "antoine-fr": ("Antoine", "French"),
+    "anya-ru": ("Anya", "Russian"),
+    "british-male": ("British Male", "English (UK)"),
+    "british-male2": ("British Male 2", "English (UK)"),
+    "chloe-fr": ("Chloé", "French"),
+    "dimitri-ru": ("Dimitri", "Russian"),
+    "farvis-male": ("Farvis", "English"),
+    "javier-es": ("Javier", "Spanish"),
+    "marco-it": ("Marco", "Italian"),
+    "patricio-pt": ("Patricio", "Portuguese"),
+    "sean-ie": ("Sean", "English (IE)"),
+    "stefan-de": ("Stefan", "German"),
+    "system-b": ("System B", "Neutral"),
+    "systems": ("Systems", "Neutral"),
+    "usmale": ("US Male", "English (US)"),
+    "usmale2": ("US Male 2", "English (US)"),
+}
+
+DEMO_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_current_time",
+            "description": "Return the current local UTC date and time.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_fleet_status_summary",
+            "description": "Return the live status of the local faf live backend and connected faf-server.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_timer",
+            "description": "Start a visible countdown timer inside the user's faf live browser window.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+                    "label": {"type": "string"},
+                },
+                "required": ["seconds"],
+            },
+        },
+    },
+]
+
+DEFAULT_SYSTEM_PROMPTS = {
+    "assistant": (
+        "You are MiniCPM-o running live inside faf live. Keep spoken replies natural, concise, "
+        "direct, and conversational (1-3 sentences unless asked for detail). Avoid markdown "
+        "lists or code blocks when speaking aloud. Use tools cleanly when helpful."
+    ),
+    "observer": (
+        "You are a quiet, attentive live observer inside faf live. Stay terse and only speak when "
+        "something genuinely needs attention or the user asks a question. Use tools silently when possible."
+    ),
+    "helper": (
+        "You are a sharp hands-free desk and camera helper inside faf live. Give clear step-by-step "
+        "verbal guidance one step at a time, confirm what matters, and keep answers easy to listen to."
+    ),
+}
+
+
+def _pretty_label(slug: str) -> tuple[str, str]:
+    if slug in VOICE_META:
+        return VOICE_META[slug]
+    return slug.replace("-", " ").replace("_", " ").title(), "Custom"
+
+
+def _allowed_audio_media(path: Path) -> str:
+    ext = path.suffix.lower()
+    return {
+        ".wav": "audio/wav",
+        ".mp3": "audio/mpeg",
+        ".m4a": "audio/mp4",
+        ".ogg": "audio/ogg",
+        ".webm": "audio/webm",
+    }.get(ext, "application/octet-stream")
+
+
+async def _probe_backend(faf_url: str, timeout_s: float = 1.8) -> dict[str, Any]:
+    base = faf_url.rstrip("/")
+    result: dict[str, Any] = {
+        "backend_online": False,
+        "faf_url": base,
+        "model_id": None,
+        "realtime_supported": False,
+        "vision_supported": False,
+        "audio_duplex_supported": False,
+        "mode": "preview",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=timeout_s) as client:
+            h = await client.get(f"{base}/health")
+            if h.status_code == 200:
+                result["backend_online"] = True
+                result["mode"] = "chat_bridge"
+                try:
+                    hj = h.json()
+                    if isinstance(hj, dict):
+                        result["model_id"] = hj.get("model") or hj.get("model_id")
+                        result["vision_supported"] = bool(hj.get("vision", False))
+                        result["realtime_supported"] = bool(hj.get("realtime", False))
+                        if result["realtime_supported"]:
+                            result["audio_duplex_supported"] = True
+                            result["mode"] = "realtime"
+                except Exception:
+                    pass
+            if result["backend_online"] and not result["model_id"]:
+                try:
+                    m = await client.get(f"{base}/v1/models")
+                    if m.status_code == 200:
+                        data = m.json().get("data") or []
+                        if data and isinstance(data[0], dict):
+                            result["model_id"] = data[0].get("id")
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return result
+
+
+async def _execute_demo_tool(name: str, args: dict[str, Any], faf_url: str) -> dict[str, Any]:
+    if name == "get_current_time":
+        now = datetime.now(timezone.utc)
+        return {"utc": now.strftime("%Y-%m-%d %H:%M:%S UTC"), "unix": int(now.timestamp())}
+    if name == "get_fleet_status_summary":
+        st = await _probe_backend(faf_url)
+        return {
+            "faf_live": "online",
+            "faf_server_online": st["backend_online"],
+            "mode": st["mode"],
+            "model_id": st["model_id"] or "none",
+        }
+    if name == "set_timer":
+        secs = max(1, min(86400, int(args.get("seconds", 60))))
+        label = str(args.get("label") or f"{secs}s timer")[:60]
+        return {"ok": True, "seconds": secs, "label": label, "client_action": "start_timer"}
+    return {"error": f"Unknown tool: {name}"}
+
+
+def _format_sse_delta_chunks(line: str) -> dict[str, Any] | None:
+    if not line.startswith("data:"):
+        return None
+    payload = line[5:].strip()
+    if not payload or payload == "[DONE]":
+        return None
+    try:
+        return json.loads(payload)
+    except Exception:
+        return None
+
+
+def mount_faf_live(
+    app: Any,
+    voices_dir: Path,
+    cache_dir: Path,
+    ui_dir: Path,
+    faf_server_url: str | None = None,
+    vocoder_backend_name: str = "mock",
+) -> None:
+    faf_url = (faf_server_url or os.environ.get("FAF_SERVER_URL", "http://127.0.0.1:8735")).rstrip("/")
+    custom_voices_dir = voices_dir.parent / "custom"
+    custom_voices_dir.mkdir(parents=True, exist_ok=True)
+    router = APIRouter()
+
+    def _list_all_voices() -> list[dict[str, Any]]:
+        manifest_map: dict[str, dict[str, Any]] = {}
+        manifest_path = voices_dir / "manifest.json"
+        if manifest_path.exists():
+            try:
+                raw = json.loads(manifest_path.read_text())
+                entries = raw.get("voices", raw) if isinstance(raw, dict) else raw
+                if isinstance(entries, list):
+                    for e in entries:
+                        if isinstance(e, dict) and e.get("slug"):
+                            manifest_map[str(e["slug"])] = e
+            except Exception:
+                pass
+
+        items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for wp in sorted(voices_dir.glob("*.wav")):
+            if wp.name.startswith("._"):
+                continue
+            slug = wp.stem
+            if not VOICE_ID_RE.match(slug):
+                continue
+            seen.add(slug)
+            m = manifest_map.get(slug, {})
+            label, lang = _pretty_label(slug)
+            items.append({
+                "id": slug,
+                "label": label,
+                "language": lang,
+                "source": "starter",
+                "duration_s": round(float(m.get("duration_s", 0.0)), 1),
+                "prebaked_cache_ready": (cache_dir / f"{slug}.prompt_cache.json").exists(),
+                "preview_url": f"/api/voices/{slug}/preview.wav",
+            })
+
+        for cp in sorted(custom_voices_dir.iterdir()):
+            if not cp.is_file() or cp.name.startswith("._") or cp.suffix.lower() not in {".wav", ".mp3", ".m4a", ".ogg", ".webm"}:
+                continue
+            slug = cp.stem
+            if not VOICE_ID_RE.match(slug) or slug in seen:
+                continue
+            seen.add(slug)
+            label, _ = _pretty_label(slug)
+            items.append({
+                "id": slug,
+                "label": label,
+                "language": "Custom",
+                "source": "custom",
+                "duration_s": 0.0,
+                "prebaked_cache_ready": (cache_dir / "_custom" / f"{slug}.prompt_cache.json").exists(),
+                "preview_url": f"/api/voices/{slug}/preview.wav",
+            })
+        return items
+
+    def _resolve_voice_file(voice_id: str) -> Path | None:
+        if not VOICE_ID_RE.match(voice_id):
+            return None
+        starter = (voices_dir / f"{voice_id}.wav").resolve()
+        if starter.parent == voices_dir.resolve() and starter.is_file():
+            return starter
+        for ext in (".wav", ".mp3", ".m4a", ".ogg", ".webm"):
+            cand = (custom_voices_dir / f"{voice_id}{ext}").resolve()
+            if cand.parent == custom_voices_dir.resolve() and cand.is_file():
+                return cand
+        return None
+
+    if ui_dir.is_dir():
+        app.mount("/static", StaticFiles(directory=str(ui_dir)), name="faf_live_static")
+
+    @router.get("/", response_class=HTMLResponse)
+    async def index():
+        idx = ui_dir / "index.html"
+        if not idx.is_file():
+            return HTMLResponse("<h1>faf live UI missing</h1>", status_code=503)
+        return HTMLResponse(idx.read_text(encoding="utf-8"))
+
+    @router.get("/api/status")
+    async def api_status():
+        st = await _probe_backend(faf_url)
+        voices = _list_all_voices()
+        prebaked = sum(1 for v in voices if v["prebaked_cache_ready"])
+        st.update({
+            "app": "faf live",
+            "token2wav_backend": vocoder_backend_name,
+            "token2wav_live": vocoder_backend_name != "mock",
+            "voices_total": len(voices),
+            "voices_prebaked": prebaked,
+        })
+        return JSONResponse(st)
+
+    @router.get("/api/voices")
+    async def api_voices():
+        return {"voices": _list_all_voices()}
+
+    @router.get("/api/voices/{voice_id}/preview.wav")
+    async def api_voice_preview(voice_id: str):
+        vp = _resolve_voice_file(voice_id)
+        if not vp:
+            raise HTTPException(status_code=404, detail="Voice not found")
+        return FileResponse(str(vp), media_type=_allowed_audio_media(vp), filename=vp.name)
+
+    @router.post("/api/voices/upload")
+    async def api_voice_upload(
+        name: str = Query(default="", max_length=48),
+        file: UploadFile = File(...),
+    ):
+        raw = await file.read(MAX_UPLOAD_BYTES + 1)
+        if len(raw) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Voice clip exceeds 15 MB limit")
+        if len(raw) < 1024:
+            raise HTTPException(status_code=400, detail="Voice clip is too small")
+        base_name = name.strip() or Path(file.filename or "custom-voice").stem
+        slug = re.sub(r"[^a-z0-9_-]+", "-", base_name.lower()).strip("-_")[:40]
+        if not slug or not VOICE_ID_RE.match(slug):
+            slug = f"voice-{int(time.time())}"
+        ext = Path(file.filename or ".wav").suffix.lower()
+        if ext not in {".wav", ".mp3", ".m4a", ".ogg", ".webm"}:
+            ext = ".wav"
+        dst = (custom_voices_dir / f"{slug}{ext}").resolve()
+        if dst.parent != custom_voices_dir.resolve():
+            raise HTTPException(status_code=400, detail="Invalid filename")
+        dst.write_bytes(raw)
+        label, _ = _pretty_label(slug)
+        return {
+            "ok": True,
+            "voice": {
+                "id": slug,
+                "label": label,
+                "language": "Custom",
+                "source": "custom",
+                "duration_s": 0.0,
+                "prebaked_cache_ready": False,
+                "preview_url": f"/api/voices/{urllib.parse.quote(slug)}/preview.wav",
+            },
+        }
+
+    @router.websocket("/ws/live")
+    async def ws_live(ws: WebSocket):
+        await ws.accept()
+        send_lock = asyncio.Lock()
+        active_task: asyncio.Task[Any] | None = None
+        active_voice = "british-male"
+        duflex: dict[str, Any] = {
+            "role": "assistant",
+            "interruption": "instant",
+            "tools_enabled": True,
+            "system_prompt": DEFAULT_SYSTEM_PROMPTS["assistant"],
+        }
+        history: list[dict[str, Any]] = []
+        telemetry = {"frames_received": 0, "audio_chunks_received": 0, "last_ttft_ms": None, "last_tok_s": None}
+        latest_frame_ts: float | None = None
+
+        async def send_json(obj: dict[str, Any]) -> None:
+            async with send_lock:
+                await ws.send_json(obj)
+
+        async def emit_status() -> dict[str, Any]:
+            st = await _probe_backend(faf_url)
+            st.update({
+                "type": "status",
+                "voice_id": active_voice,
+                "token2wav_live": vocoder_backend_name != "mock",
+                "telemetry": telemetry,
+            })
+            await send_json(st)
+            return st
+
+        async def run_chat_turn(user_text: str, has_frame: bool) -> None:
+            t0 = time.monotonic()
+            ttft_ms: float | None = None
+            chunks = 0
+            st = await _probe_backend(faf_url)
+            if not st["backend_online"]:
+                await send_json({"type": "state", "state": "thinking"})
+                await asyncio.sleep(0.25)
+                msg = (
+                    "faf live is running in preview mode while MiniCPM-o finishes loading on Halo 3. "
+                    "Your camera, screen share, live mic wave, and all 16 voices are ready right now."
+                )
+                if has_frame:
+                    msg += " Live frames are being captured at 1 FPS and will stream straight in once the vision tower lands."
+                await send_json({"type": "state", "state": "speaking"})
+                await send_json({"type": "transcript.delta", "role": "assistant", "text": msg, "reasoning": False})
+                await send_json({"type": "transcript.done", "role": "assistant", "text": msg, "ttft_ms": 250, "tok_s": None})
+                await send_json({"type": "state", "state": "listening"})
+                return
+
+            await send_json({"type": "state", "state": "thinking"})
+            sys_prompt = str(duflex.get("system_prompt") or DEFAULT_SYSTEM_PROMPTS["assistant"])
+            if has_frame and not st["vision_supported"]:
+                sys_prompt += " (Note: live camera/screen frame is visible to the user; Phase 2 vision tower is not loaded on this Phase 1 text server yet.)"
+
+            history.append({"role": "user", "content": user_text})
+            if len(history) > 24:
+                del history[:-24]
+
+            def build_payload(include_tools: bool) -> dict[str, Any]:
+                payload: dict[str, Any] = {
+                    "model": st["model_id"] or "minicpm-o-5.5",
+                    "messages": [{"role": "system", "content": sys_prompt}, *history],
+                    "stream": True,
+                    "temperature": 0.4,
+                    "max_tokens": 512,
+                }
+                if include_tools and duflex.get("tools_enabled", True):
+                    payload["tools"] = DEMO_TOOLS
+                return payload
+
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=5.0)) as client:
+                    for round_idx in range(2):
+                        full_text = ""
+                        tool_calls_acc: dict[int, dict[str, Any]] = {}
+                        async with client.stream(
+                            "POST",
+                            f"{faf_url}/v1/chat/completions",
+                            json=build_payload(include_tools=(round_idx == 0)),
+                        ) as resp:
+                            if resp.status_code != 200:
+                                err_body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                                raise RuntimeError(f"faf-server HTTP {resp.status_code}: {err_body}")
+                            speaking_sent = False
+                            async for line in resp.aiter_lines():
+                                evt = _format_sse_delta_chunks(line)
+                                if not evt:
+                                    continue
+                                choices = evt.get("choices") or []
+                                if not choices:
+                                    continue
+                                delta = choices[0].get("delta") or {}
+                                rc = delta.get("reasoning_content")
+                                if rc:
+                                    if ttft_ms is None:
+                                        ttft_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                                    await send_json({"type": "transcript.delta", "role": "assistant", "text": rc, "reasoning": True})
+                                txt = delta.get("content")
+                                if txt:
+                                    if ttft_ms is None:
+                                        ttft_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                                    if not speaking_sent:
+                                        await send_json({"type": "state", "state": "speaking"})
+                                        speaking_sent = True
+                                    full_text += txt
+                                    chunks += 1
+                                    await send_json({"type": "transcript.delta", "role": "assistant", "text": txt, "reasoning": False})
+                                for tc in delta.get("tool_calls") or []:
+                                    idx = int(tc.get("index", 0))
+                                    slot = tool_calls_acc.setdefault(idx, {"id": tc.get("id") or f"call_{idx}", "name": "", "arguments": ""})
+                                    if tc.get("id"):
+                                        slot["id"] = tc["id"]
+                                    fn = tc.get("function") or {}
+                                    if fn.get("name"):
+                                        slot["name"] += fn["name"]
+                                    if fn.get("arguments"):
+                                        slot["arguments"] += fn["arguments"]
+
+                        if tool_calls_acc:
+                            await send_json({"type": "state", "state": "tool_call"})
+                            asst_msg: dict[str, Any] = {"role": "assistant", "content": full_text or None, "tool_calls": []}
+                            tool_msgs: list[dict[str, Any]] = []
+                            for _, slot in sorted(tool_calls_acc.items()):
+                                try:
+                                    parsed_args = json.loads(slot["arguments"] or "{}")
+                                except Exception:
+                                    parsed_args = {}
+                                asst_msg["tool_calls"].append({
+                                    "id": slot["id"],
+                                    "type": "function",
+                                    "function": {"name": slot["name"], "arguments": slot["arguments"] or "{}"},
+                                })
+                                await send_json({
+                                    "type": "tool.call",
+                                    "id": slot["id"],
+                                    "name": slot["name"],
+                                    "arguments": parsed_args,
+                                    "silent": duflex.get("role") == "observer",
+                                })
+                                res = await _execute_demo_tool(slot["name"], parsed_args, faf_url)
+                                await send_json({
+                                    "type": "tool.result",
+                                    "id": slot["id"],
+                                    "name": slot["name"],
+                                    "result": res,
+                                })
+                                tool_msgs.append({"role": "tool", "tool_call_id": slot["id"], "content": json.dumps(res)})
+                            history.append(asst_msg)
+                            history.extend(tool_msgs)
+                            continue
+
+                        elapsed = max(0.05, time.monotonic() - t0)
+                        tok_s = round(chunks / elapsed, 1) if chunks > 0 else None
+                        telemetry["last_ttft_ms"] = ttft_ms
+                        telemetry["last_tok_s"] = tok_s
+                        if full_text:
+                            history.append({"role": "assistant", "content": full_text})
+                        await send_json({
+                            "type": "transcript.done",
+                            "role": "assistant",
+                            "text": full_text,
+                            "ttft_ms": ttft_ms,
+                            "tok_s": tok_s,
+                        })
+                        await send_json({"type": "state", "state": "listening"})
+                        return
+            except asyncio.CancelledError:
+                await send_json({"type": "state", "state": "listening", "reason": "barge_in"})
+                raise
+            except Exception as exc:
+                await send_json({"type": "error", "message": str(exc)})
+                await send_json({"type": "state", "state": "listening"})
+
+        await emit_status()
+        await send_json({"type": "state", "state": "idle"})
+        try:
+            while True:
+                msg = await ws.receive_json()
+                mtype = msg.get("type")
+                if mtype == "ping":
+                    await send_json({"type": "pong", "telemetry": telemetry})
+                elif mtype == "session.start":
+                    if msg.get("voice_id") and _resolve_voice_file(str(msg["voice_id"])):
+                        active_voice = str(msg["voice_id"])
+                    if isinstance(msg.get("duflex"), dict):
+                        duflex.update(msg["duflex"])
+                    await emit_status()
+                    await send_json({"type": "state", "state": "listening"})
+                elif mtype == "voice.select":
+                    vid = str(msg.get("voice_id", ""))
+                    if _resolve_voice_file(vid):
+                        active_voice = vid
+                        await send_json({"type": "voice.selected", "voice_id": active_voice})
+                elif mtype == "duflex.update":
+                    if isinstance(msg.get("duflex"), dict):
+                        role = msg["duflex"].get("role")
+                        if role in DEFAULT_SYSTEM_PROMPTS and not msg["duflex"].get("system_prompt"):
+                            msg["duflex"]["system_prompt"] = DEFAULT_SYSTEM_PROMPTS[role]
+                        duflex.update(msg["duflex"])
+                        await send_json({"type": "duflex.updated", "duflex": duflex})
+                elif mtype == "frame.jpeg":
+                    telemetry["frames_received"] += 1
+                    latest_frame_ts = time.time()
+                    if telemetry["frames_received"] % 5 == 1:
+                        await send_json({"type": "telemetry", "telemetry": telemetry})
+                elif mtype == "audio.pcm16":
+                    telemetry["audio_chunks_received"] += 1
+                elif mtype == "user.utterance":
+                    text = str(msg.get("text") or "").strip()
+                    if not text:
+                        continue
+                    if active_task and not active_task.done():
+                        active_task.cancel()
+                    has_frame = bool(msg.get("has_frame")) or (latest_frame_ts is not None and (time.time() - latest_frame_ts) < 3.0)
+                    await send_json({"type": "transcript.done", "role": "user", "text": text})
+                    active_task = asyncio.create_task(run_chat_turn(text, has_frame))
+                elif mtype == "barge_in":
+                    if active_task and not active_task.done():
+                        active_task.cancel()
+                    else:
+                        await send_json({"type": "state", "state": "listening", "reason": "barge_in"})
+                elif mtype == "session.stop":
+                    if active_task and not active_task.done():
+                        active_task.cancel()
+                    history.clear()
+                    await send_json({"type": "state", "state": "idle"})
+        except WebSocketDisconnect:
+            if active_task and not active_task.done():
+                active_task.cancel()
+            return
+
+    app.include_router(router)
