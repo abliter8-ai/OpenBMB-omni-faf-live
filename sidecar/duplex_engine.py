@@ -274,17 +274,31 @@ class MiniCPMODuplexEngine:
         self._trimmed_cache[key] = str(out_path)
         return str(out_path)
 
+    def _load_ref_pcm16k(self, wav_path: str) -> np.ndarray:
+        import soundfile as sf
+
+        audio, sr = sf.read(wav_path, dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        if sr != 16000:
+            import librosa
+
+            audio = librosa.resample(audio, orig_sr=sr, target_sr=16000)
+        return np.asarray(audio, dtype=np.float32)
+
     def start_session(self, voice_wav_path: Path | None, system_prompt: str) -> None:
         with self._lock:
             if not self._loaded:
                 raise RuntimeError("Duplex engine not loaded")
             ref_path = self._trim_voice_ref(voice_wav_path) if (voice_wav_path and voice_wav_path.exists()) else None
+            ref_audio_np = self._load_ref_pcm16k(ref_path) if ref_path else None
             self._active_ref_wav = ref_path
             self._duplex.clear_session_stop()
             self._duplex.clear_break_event()
             self._duplex.prepare(
                 prefix_system_prompt=system_prompt,
-                ref_audio_path=ref_path,
+                ref_audio=ref_audio_np,
+                prompt_wav_path=ref_path,
             )
             self._session_ready = True
 
@@ -293,6 +307,10 @@ class MiniCPMODuplexEngine:
             if not self._loaded or not voice_wav_path.exists():
                 return
             self._active_ref_wav = self._trim_voice_ref(voice_wav_path)
+            try:
+                self._duplex._init_token2wav_cache(self._active_ref_wav)
+            except Exception as exc:
+                print(f"[faf live] voice cache switch warning: {exc}", flush=True)
 
     def barge_in(self) -> None:
         if self._duplex is not None:

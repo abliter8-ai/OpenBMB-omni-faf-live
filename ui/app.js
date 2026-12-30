@@ -447,17 +447,15 @@
     const f32 = new Float32Array(n);
     for (let i = 0; i < n; i++) f32[i] = i16[i] / 32768;
 
-    // Smooth 6ms cosine edge de-click so chunk seams or underrun recoveries never crackle
+    // Token2Wav's causal HiFT vocoder is phase-continuous across contiguous chunks:
+    // ONLY apply a gentle 5ms fade-in when starting fresh after silence (never zero-clamp contiguous seams!)
     const now = state.audioCtx.currentTime;
     const contiguous = state.playbackEnd > now + 0.005;
-    const ramp = Math.min(144, Math.floor(n / 8));
     if (!contiguous) {
+      const ramp = Math.min(120, Math.floor(n / 8));
       for (let i = 0; i < ramp; i++) {
         f32[i] *= 0.5 * (1 - Math.cos((Math.PI * i) / ramp));
       }
-    }
-    for (let i = 0; i < ramp; i++) {
-      f32[n - 1 - i] *= 0.5 * (1 - Math.cos((Math.PI * i) / ramp));
     }
 
     const ab = state.audioCtx.createBuffer(1, n, sr);
@@ -465,8 +463,8 @@
     const src = state.audioCtx.createBufferSource();
     src.buffer = ab;
     src.connect(state.audioCtx.destination);
-    // 280ms initial turn jitter cushion absorbs per-chunk variance so continuous speech never stutters
-    const at = contiguous ? state.playbackEnd : now + 0.28;
+    // 320ms initial turn jitter cushion absorbs per-chunk variance so continuous speech never stutters
+    const at = contiguous ? state.playbackEnd : now + 0.32;
     src.start(at);
     state.playbackEnd = at + ab.duration;
     state.activeSources.push(src);
