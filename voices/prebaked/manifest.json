@@ -1,0 +1,327 @@
+{
+  "format": "minicpmo-5.5-t2w-voice-profile-v1",
+  "clip_seconds": 8.0,
+  "sample_rate": 16000,
+  "voices": [
+    {
+      "slug": "antoine-fr",
+      "file": "antoine-fr.safetensors",
+      "size_bytes": 129004,
+      "sha256": "3e6366486bcc582649d2a7723c972744d27b127417e06dae30fcdce1d9c1db43",
+      "tensors": {
+        "prompt_token": [
+          1
+        ],
+        "embedding": [
+          1,
+          192
+        ],
+        "prompt_feat": [
+          1,
+          400,
+          80
+        ]
+      }
+    },
+    {
+      "slug": "anya-ru",
+      "file": "anya-ru.safetensors",
+      "size_bytes": 129004,
+      "sha256": "19788af37a979fc88e32e293d9d9ae6e28c7cc06b244649c986daec36c1c1c4f",
+      "tensors": {
+        "prompt_token": [
+          1
+        ],
+        "embedding": [
+          1,
+          192
+        ],
+        "prompt_feat": [
+          1,
+          400,
+          80
+        ]
+      }
+    },
+    {
+      "slug": "british-male",
+      "file": "british-male.safetensors",
+      "size_bytes": 129004,
+      "sha256": "1553c525cd8e6344b76ca1e9a6b723b0f949e275c9b70c353cb1023f75f68dc7",
+      "tensors": {
+        "prompt_token": [
+          1
+        ],
+        "embedding": [
+          1,
+          192
+        ],
+        "prompt_feat": [
+          1,
+          400,
+          80
+        ]
+      }
+    },
+    {
+      "slug": "british-male2",
+      "file": "british-male2.safetensors",
+      "size_bytes": 129004,
+      "sha256": "409ae58cf0eaf9b39a68a9544b54b6e92c8e83a9901c50f19db4c5e3610c340b",
+      "tensors": {
+        "prompt_token": [
+          1
+        ],
+        "embedding": [
+          1,
+          192
+        ],
+        "prompt_feat": [
+          1,
+          400,
+          80
+        ]
+      }
+    },
+    {
+      "slug": "chloe-fr",
+      "file": "chloe-fr.safetensors",
+      "size_bytes": 129004,
+      "sha256": "3ae4af4a52d1ee705e2833e515c1869dc92883d51f83f18769c427bdb2d3a7d9",
+      "tensors": {
+        "prompt_token": [
+          1
+        ],
+        "embedding": [
+          1,
+          192
+        ],
+        "prompt_feat": [
+          1,
+          400,
+          80
+        ]
+      }
+    },
+    {
+      "slug": "dimitri-ru",
+      "file": "dimitri-ru.safetensors",
+      "size_bytes": 129004,
+      "sha256": "65f936fdce9994989f6c6b019203f4a6131af0f95300c0052e7db5ae8f492f35",
+      "tensors": {
+        "prompt_token": [
+          1
+        ],
+        "embedding": [
+          1,
+          192
+        ],
+        "prompt_feat": [
+          1,
+          400,
+          80
+        ]
+      }
+    },
+    {
+      "slug": "farvis-male",
+      "file": "farvis-male.safetensors",
+      "size_bytes": 129004,
+      "sha256": "90e224ea4ac5d2d4cf132eb6655ff569f7dbd893096745845ddd57296b55dd16",
+      "tensors": {
+        "prompt_token": [
+          1
+        ],
+        "embedding": [
+          1,
+          192
+        ],
+        "prompt_feat": [
+          1,
+          400,
+          80
+        ]
+      }
+    },
+    {
+      "slug": "javier-es",
+      "file": "javier-es.safetensors",
+      "size_bytes": 129004,
+      "sha256": "9fefad430b8f6432d3f2f6e5fa75ac3cf51a76c60f8e2b60bb31a9d9b770557d",
+      "tensors": {
+        "prompt_token": [
+          1
+        ],
+        "embedding": [
+          1,
+          192
+        ],
+        "prompt_feat": [
+          1,
+          400,
+          80
+        ]
+      }
+    },
+    {
+      "slug": "marco-it",
+      "file": "marco-it.safetensors",
+      "size_bytes": 129004,
+      "sha256": "8d8d0fe388f13628fe35a82b168beacb6013a50502d00d0d285979b5e3dd76e3",
+      "tensors": {
+        "prompt_token": [
+          1
+        ],
+        "embedding": [
+          1,
+          192
+        ],
+        "prompt_feat": [
+          1,
+          400,
+          80
+        ]
+      }
+    },
+    {
+      "slug": "patricio-pt",
+      "file": "patricio-pt.safetensors",
+      "size_bytes": 129004,
+      "sha256": "7a5c63a5f82ebff9b49598f363d426e3638ddb5f6dbc5ffa20d937b55dcf909b",
+      "tensors": {
+        "prompt_token": [
+          1
+        ],
+        "embedding": [
+          1,
+          192
+        ],
+        "prompt_feat": [
+          1,
+          400,
+          80
+        ]
+      }
+    },
+    {
+      "slug": "sean-ie",
+      "file": "sean-ie.safetensors",
+      "size_bytes": 129004,
+      "sha256": "73b24e6ac9f2a21564305ec8fca988d1a9e2ad0e8136ecdde214e501eed86f8f",
+      "tensors": {
+        "prompt_token": [
+          1
+        ],
+        "embedding": [
+          1,
+          192
+        ],
+        "prompt_feat": [
+          1,
+          400,
+          80
+        ]
+      }
+    },
+    {
+      "slug": "stefan-de",
+      "file": "stefan-de.safetensors",
+      "size_bytes": 129004,
+      "sha256": "89321d2afe35bbb319181770fafbb0ec09e9a84df1b51fcb14b55fdfabb96a56",
+      "tensors": {
+        "prompt_token": [
+          1
+        ],
+        "embedding": [
+          1,
+          192
+        ],
+        "prompt_feat": [
+          1,
+          400,
+          80
+        ]
+      }
+    },
+    {
+      "slug": "system-b",
+      "file": "system-b.safetensors",
+      "size_bytes": 129004,
+      "sha256": "b363c704a3525726ce0388fc80677cb3ba6b03d922a9ff78d3ef217d3a92059d",
+      "tensors": {
+        "prompt_token": [
+          1
+        ],
+        "embedding": [
+          1,
+          192
+        ],
+        "prompt_feat": [
+          1,
+          400,
+          80
+        ]
+      }
+    },
+    {
+      "slug": "systems",
+      "file": "systems.safetensors",
+      "size_bytes": 129004,
+      "sha256": "81f5731603f353114836b264c7b866942ee40580eb25b054137c23ce6b1f7e0d",
+      "tensors": {
+        "prompt_token": [
+          1
+        ],
+        "embedding": [
+          1,
+          192
+        ],
+        "prompt_feat": [
+          1,
+          400,
+          80
+        ]
+      }
+    },
+    {
+      "slug": "usmale",
+      "file": "usmale.safetensors",
+      "size_bytes": 129004,
+      "sha256": "703222a212274131316c3f8083c5d5316a370f9301c8783e120f7ba5d9478753",
+      "tensors": {
+        "prompt_token": [
+          1
+        ],
+        "embedding": [
+          1,
+          192
+        ],
+        "prompt_feat": [
+          1,
+          400,
+          80
+        ]
+      }
+    },
+    {
+      "slug": "usmale2",
+      "file": "usmale2.safetensors",
+      "size_bytes": 129004,
+      "sha256": "6c4e63aeb4c262e51b832f087f34179883713ad51b61a11f407a6e93cb30b8b8",
+      "tensors": {
+        "prompt_token": [
+          1
+        ],
+        "embedding": [
+          1,
+          192
+        ],
+        "prompt_feat": [
+          1,
+          400,
+          80
+        ]
+      }
+    }
+  ]
+}

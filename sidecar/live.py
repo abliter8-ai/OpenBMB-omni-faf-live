@@ -243,13 +243,14 @@ def mount_faf_live(
             seen.add(slug)
             m = manifest_map.get(slug, {})
             label, lang = _pretty_label(slug)
+            prebaked_dir = voices_dir.parent / "prebaked"
             items.append({
                 "id": slug,
                 "label": label,
                 "language": lang,
                 "source": "starter",
                 "duration_s": round(float(m.get("duration_s", 0.0)), 1),
-                "prebaked_cache_ready": (cache_dir / f"{slug}.prompt_cache.json").exists(),
+                "prebaked_cache_ready": (prebaked_dir / f"{slug}.safetensors").exists() or (cache_dir / f"{slug}.prompt_cache.json").exists(),
                 "preview_url": f"/api/voices/{slug}/preview.wav",
             })
 
