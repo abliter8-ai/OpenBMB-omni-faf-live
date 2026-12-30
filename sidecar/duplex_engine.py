@@ -41,6 +41,65 @@ class FafLlmRunner:
         r.raise_for_status()
         self.pos = 0
 
+    def health(self) -> dict[str, Any]:
+        r = self.sess.get(f"{self.url}/health", timeout=10)
+        r.raise_for_status()
+        return r.json()
+
+    def encode_vision(self, pv: Any, grid_h: int, grid_w: int, device: Any) -> Any:
+        import torch
+
+        raw = (
+            pv.to(dtype=torch.bfloat16, device="cpu")
+            .contiguous()
+            .view(torch.uint16)
+            .numpy()
+            .tobytes()
+        )
+        r = self.sess.post(
+            f"{self.url}/v1/omni/encode_vision?h={grid_h}&w={grid_w}",
+            data=raw,
+            headers={"Content-Type": "application/octet-stream"},
+            timeout=60,
+        )
+        r.raise_for_status()
+        rows = int(r.headers["X-Out-Rows"])
+        dim = int(r.headers["X-Out-Dim"])
+        arr = np.frombuffer(r.content, dtype=np.uint16).copy()
+        return torch.from_numpy(arr).view(torch.bfloat16).view(rows, dim).to(device)
+
+    def encode_audio(
+        self,
+        mel: Any,
+        *,
+        prefix_trim: int = 0,
+        suffix_trim: int = 0,
+        reset: bool = False,
+        device: Any = "cuda",
+    ) -> Any:
+        import torch
+
+        raw = (
+            mel.to(dtype=torch.bfloat16, device="cpu")
+            .contiguous()
+            .view(torch.uint16)
+            .numpy()
+            .tobytes()
+        )
+        t_mel = int(mel.shape[-1])
+        rst = 1 if reset else 0
+        r = self.sess.post(
+            f"{self.url}/v1/omni/encode_audio?t_mel={t_mel}&prefix_trim={prefix_trim}&suffix_trim={suffix_trim}&reset={rst}",
+            data=raw,
+            headers={"Content-Type": "application/octet-stream"},
+            timeout=60,
+        )
+        r.raise_for_status()
+        rows = int(r.headers["X-Out-Rows"])
+        dim = int(r.headers["X-Out-Dim"])
+        arr = np.frombuffer(r.content, dtype=np.uint16).copy()
+        return torch.from_numpy(arr).view(torch.bfloat16).view(rows, dim).to(device)
+
     def get_seq_length(self) -> int:
         return self.pos
 
@@ -100,6 +159,8 @@ class MiniCPMODuplexEngine:
         self._model: Any = None
         self._duplex: Any = None
         self._runner: FafLlmRunner | None = None
+        self._vision_native: bool = False
+        self._audio_native: bool = False
         self._active_ref_wav: str | None = None
         self._trimmed_cache: dict[str, str] = {}
         self._trim_dir = Path(tempfile.mkdtemp(prefix="faf_live_refs_"))
@@ -135,11 +196,26 @@ class MiniCPMODuplexEngine:
                 MiniCPMO = get_class_from_dynamic_module("modeling_minicpmo.MiniCPMO", self.model_dir)
                 MiniCPMODuplex = get_class_from_dynamic_module("cap_duplex.MiniCPMODuplex", self.model_dir)
 
+                runner = FafLlmRunner(self.faf_omni_url)
+                bridge_health = {}
+                try:
+                    bridge_health = runner.health()
+                except Exception:
+                    bridge_health = {}
+                self._vision_native = bool(bridge_health.get("vision_native", False))
+                self._audio_native = bool(bridge_health.get("audio_native", False))
+
                 config = AutoConfig.from_pretrained(self.model_dir, trust_remote_code=True)
                 config.init_tts = True
                 saved_layers = config.num_hidden_layers
+                saved_init_vision = getattr(config, "init_vision", True)
+                saved_init_audio = getattr(config, "init_audio", True)
                 config.num_hidden_layers = 0
                 config.layer_types = []
+                if self._vision_native:
+                    config.init_vision = False
+                if self._audio_native:
+                    config.init_audio = False
 
                 # Instantiate directly (NOT meta+to_empty) so non-persistent RoPE inv_freq
                 # buffers inside model.tts are properly initialized! (num_hidden_layers=0 keeps LLM unallocated.)
@@ -162,8 +238,62 @@ class MiniCPMODuplexEngine:
                 model.to(device="cuda", dtype=torch.bfloat16)
                 model.eval()
                 model.config.num_hidden_layers = saved_layers
-                runner = FafLlmRunner(self.faf_omni_url)
+                model.config.init_vision = saved_init_vision
+                model.config.init_audio = saved_init_audio
                 model.llm._llm_runner = runner
+                model.audio_past_key_values = None
+
+                if self._vision_native:
+                    def native_get_vision_embedding(data):
+                        if "vision_hidden_states" in data:
+                            return data["vision_hidden_states"]
+                        device = model.llm.model.embed_tokens.weight.device
+                        tgt_sizes_list = data["tgt_sizes"]
+                        pixel_values_list = data["pixel_values"]
+                        vision_hidden_states = []
+                        for pvs, ts in zip(pixel_values_list, tgt_sizes_list):
+                            if not pvs:
+                                vision_hidden_states.append([])
+                                continue
+                            ts_cpu = ts.cpu() if hasattr(ts, "cpu") else torch.tensor(ts)
+                            if ts_cpu.ndim == 1:
+                                ts_cpu = ts_cpu.unsqueeze(0)
+                            outs = []
+                            for pv, hw in zip(pvs, ts_cpu):
+                                gh, gw = int(hw[0].item()), int(hw[1].item())
+                                outs.append(runner.encode_vision(pv, gh, gw, device))
+                            vision_hidden_states.append(outs)
+                        return vision_hidden_states
+
+                    model.get_vision_embedding = native_get_vision_embedding
+
+                if self._audio_native:
+                    def native_get_audio_embedding_streaming(
+                        data,
+                        use_extra_context=False,
+                        prefix_extra_frames=1,
+                        suffix_extra_frames=1,
+                        cnn_min_length=None,
+                    ):
+                        wavforms = data.get("audio_features", [])
+                        if len(wavforms) == 0:
+                            return [[]]
+                        device = model.llm.model.embed_tokens.weight.device
+                        mel = wavforms[0]
+                        prefix_trim = (prefix_extra_frames + 1) // 2 if (use_extra_context and prefix_extra_frames > 0) else 0
+                        suffix_trim = (suffix_extra_frames + 1) // 2 if (use_extra_context and suffix_extra_frames > 0) else 0
+                        do_reset = model.audio_past_key_values is None
+                        emb = runner.encode_audio(
+                            mel,
+                            prefix_trim=prefix_trim,
+                            suffix_trim=suffix_trim,
+                            reset=do_reset,
+                            device=device,
+                        )
+                        model.audio_past_key_values = True
+                        return [[emb]]
+
+                    model.get_audio_embedding_streaming = native_get_audio_embedding_streaming
 
                 tokenizer = AutoTokenizer.from_pretrained(self.model_dir, trust_remote_code=True)
                 processor = AutoProcessor.from_pretrained(self.model_dir, trust_remote_code=True)
@@ -213,6 +343,7 @@ class MiniCPMODuplexEngine:
                 def coalesced_reset():
                     pending_embeds.clear()
                     pending_pos.clear()
+                    model.audio_past_key_values = None
                     return orig_reset()
 
                 duplex.decoder.reset = coalesced_reset
