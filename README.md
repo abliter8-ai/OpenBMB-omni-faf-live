@@ -8,13 +8,24 @@ Decoupled **Token2Wav** companion voice sidecar and starter voice pack for runni
 
 | Component | Where it runs | Responsibility |
 | --- | --- | --- |
-| LLM backbone (`weights.faf`) | `faf-server` (native C++/HIP) | Text, reasoning, tool calling, TDM full-duplex state |
-| Vision tower (`vision.faf`) | `faf-server` (native C++/HIP) | Camera / screen frame encoding |
-| Audio encoder (`audio.faf`) | `faf-server` (native C++/HIP) | 16 kHz microphone Whisper encoding |
-| Speech-token decoder (`tts.faf`) | `faf-server` (native C++/HIP) | Text tokens → 25 Hz speaker-agnostic speech tokens |
-| **Token2Wav vocoder** | **This sidecar** | Zero-shot voice cloning + 25 Hz speech tokens → 24 kHz PCM audio |
+| LLM backbone (`weights.faf`) | `faf_omni_bridge` / `faf-server` (native C++/HIP) | Text, reasoning, tool calling, TDM full-duplex state |
+| Vision tower (`vision.faf`) | `faf_omni_bridge` (native C++/HIP) | Camera / screen frame SigLIP + Resampler encoding |
+| Audio encoder (`audio.faf`) | `faf_omni_bridge` (native C++/HIP) | 16 kHz microphone streaming Whisper encoding |
+| Speech-token decoder (`tts.faf`) | `faf_omni_bridge` (native C++/HIP) | Text tokens → 25 Hz speaker-agnostic speech tokens |
+| Token2Wav vocoder (`flow` + `hift`) | `faf_omni_bridge` (native C++/HIP) | Zero-shot voice cloning + 25 Hz speech tokens → 24 kHz PCM |
+| **`faf live` UI & duplex session** | **This sidecar** | WebSocket bridge, DuFlex session state, pre-baked voice profiles, browser UI |
 
-Because MiniCPM-o 5.5 sets `disable_spk_emb=true` on `tts`, voice identity lives 100% inside `Token2Wav`. That means you can swap starter voices or clone a custom 3–10 s voice clip with zero restart or changes to `faf-server`.
+Because MiniCPM-o 5.5 sets `disable_spk_emb=true` on `tts`, voice identity lives 100% inside `Token2Wav` (prompt token/mel/speaker profiles in `voices/prebaked/*.safetensors`). That means you can swap starter voices or clone a custom 3–10 s voice clip with zero restart or changes to `faf`.
+
+## `faf live` — Full-Duplex Browser UI
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/faf-live-home.jpg" alt="faf live start screen" width="260" /><br /><sub><b>Start Live</b> — Voice, Camera &amp; Screen</sub></td>
+    <td align="center"><img src="docs/screenshots/faf-live-voices.jpg" alt="faf live 16 pre-cached voices" width="260" /><br /><sub><b>Voices</b> — 16 pre-cached + custom clone</sub></td>
+    <td align="center"><img src="docs/screenshots/faf-live-controls.jpg" alt="faf live DuFlex controls" width="260" /><br /><sub><b>DuFlex Controls</b> — Persona, barge-in &amp; telemetry</sub></td>
+  </tr>
+</table>
 
 ## Starter Voice Pack (`voices/starter/`)
 
@@ -78,7 +89,7 @@ python3 -m sidecar.server --backend mock --port 8765
 - **Full-bleed WebGL aurora UI** styled in `faf`'s rose-pink, obsidian-plum, and orchid-lavender palette with the Laf owl mark.
 - **One-tap Voice, Camera (1 FPS), or Screen Share** launch with live AudioWorklet 16 kHz PCM capture, barge-in interruption, floating captions, and 16 auditionable starter voices + custom voice clip upload.
 - **Progressive backend modes:**
-  - `realtime`: `FAF_ENABLE_DUPLEX=1` loads MiniCPM-o 5.5's SigLIP vision, streaming Whisper audio-in, and 10-step CosyVoice2 **Token2Wav** (~5 GB ROCm GPU, never loading the 65 GB BF16 LLM) over `faf_omni_bridge` (`:8736`, 23.5 GiB `.faf` pack, 0 spills).
+  - `realtime`: `FAF_ENABLE_DUPLEX=1` runs all five MiniCPM-o 5.5 neural networks natively in C++/HIP on `faf_omni_bridge` (`:8736`, 0 register spills across 2,788 kernels; ~2.49 GB sidecar GPU footprint for embeddings/session state): **508–670 ms/tick** voice-only and **588–697 ms/tick** camera + voice (comfortably inside the 1,000 ms real-time full-duplex budget).
   - `chat_bridge`: proxies live streaming text + OpenAI tool calls (`set_timer`, `get_current_time`, `get_fleet_status_summary`) to `faf-server` (`:8735`).
   - `preview`: camera/screen preview, aurora mic reactivity, and voice audition work even with no LLM running.
 - **Systemd templates:** ready-to-install user units in `deploy/systemd/faf-omni-bridge.service` and `deploy/systemd/faf-live-rocm.service`.
