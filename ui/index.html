@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#05070B">
+  <meta name="theme-color" content="#0D0A0F">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>faf live</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css?v=2">
+  <link rel="stylesheet" href="/static/styles.css?v=3">
 </head>
 <body data-state="idle" data-in-call="false" data-media="none">
   <div class="app">
@@ -21,14 +21,20 @@
     <!-- Minimal floating top bar -->
     <header class="topbar">
       <div class="brand-group">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="none">
-            <path d="M12 2C12.9 7.4 16.6 11.1 22 12C16.6 12.9 12.9 16.6 12 22C11.1 16.6 7.4 12.9 2 12C7.4 11.1 11.1 7.4 12 2Z" fill="url(#sparkGrad)"/>
+        <span class="brand-mark" aria-hidden="true" title="Laf">
+          <svg viewBox="0 0 32 32" width="24" height="24" fill="none" stroke="url(#fafRoseGrad)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M7 9.5 9.5 6.5 13 9h6l3.5-2.5L25 9.5c1.6 2 2.2 4.6 2 7.5-.3 4.8-3.8 8-11 8S5.3 21.8 5 17c-.2-2.9.4-5.5 2-7.5Z"/>
+            <circle cx="12.2" cy="15.2" r="3.1"/>
+            <circle cx="19.8" cy="15.2" r="3.1"/>
+            <circle cx="12.2" cy="15.2" r="0.9" fill="#F488AC" stroke="none"/>
+            <circle cx="19.8" cy="15.2" r="0.9" fill="#F488AC" stroke="none"/>
+            <path d="M15 18.6 16 19.8 17 18.6"/>
+            <path d="M11.5 25.5v1.6M20.5 25.5v1.6"/>
             <defs>
-              <linearGradient id="sparkGrad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stop-color="#60CEFF"/>
-                <stop offset="52%" stop-color="#3B82F6"/>
-                <stop offset="100%" stop-color="#B794FF"/>
+              <linearGradient id="fafRoseGrad" x1="4" y1="6" x2="28" y2="27" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#F9B4CB"/>
+                <stop offset="55%" stop-color="#F47CA3"/>
+                <stop offset="100%" stop-color="#C99CF2"/>
               </linearGradient>
             </defs>
           </svg>
@@ -250,6 +256,6 @@
   </aside>
 
   <canvas id="captureCanvas" hidden></canvas>
-  <script src="/static/app.js?v=2"></script>
+  <script src="/static/app.js?v=3"></script>
 </body>
 </html>

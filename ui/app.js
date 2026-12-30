@@ -803,27 +803,27 @@
           float dRight = abs(y - (horizon * 0.74 + 0.025 * sin(x * 5.0 - uTime * 0.9)));
           float rightRibbon = exp(-dRight * dRight * 140.0) * rightFlow * (0.48 + e * 0.3);
 
-          // Left-to-right Gemini Live spectral gradient: royal cobalt -> electric cyan -> periwinkle -> lavender
-          vec3 cBlue   = vec3(0.07, 0.39, 1.00);
-          vec3 cCyan   = vec3(0.28, 0.78, 1.00);
-          vec3 cViolet = vec3(0.64, 0.49, 1.00);
-          vec3 cLilac  = vec3(0.84, 0.74, 1.00);
+          // Left-to-right faf spectral gradient: deep magenta-rose -> signature sakura pink -> blush -> orchid lavender
+          vec3 cRose   = vec3(0.88, 0.28, 0.54);
+          vec3 cPink   = vec3(0.96, 0.52, 0.68);
+          vec3 cOrchid = vec3(0.79, 0.62, 0.96);
+          vec3 cBlush  = vec3(0.98, 0.76, 0.85);
 
           float shift = 0.07 * sin(uTime * 0.35);
-          vec3 liveCol = mix(cBlue, cCyan, smoothstep(0.02, 0.42, x + shift));
-          liveCol = mix(liveCol, cViolet, smoothstep(0.40, 0.78, x + shift));
-          liveCol = mix(liveCol, cLilac, smoothstep(0.72, 1.00, x + shift));
+          vec3 liveCol = mix(cRose, cPink, smoothstep(0.02, 0.42, x + shift));
+          liveCol = mix(liveCol, cOrchid, smoothstep(0.42, 0.78, x + shift));
+          liveCol = mix(liveCol, cBlush, smoothstep(0.74, 1.00, x + shift));
 
-          // Thinking / tool-call palette leans deeper indigo -> violet -> sky
-          vec3 thinkCol = mix(vec3(0.32, 0.22, 0.96), vec3(0.72, 0.50, 1.00), smoothstep(0.0, 0.55, x));
-          thinkCol = mix(thinkCol, vec3(0.32, 0.76, 1.00), smoothstep(0.55, 1.0, x));
+          // Thinking / tool-call palette leans richer orchid-violet -> sakura rose -> warm peach
+          vec3 thinkCol = mix(vec3(0.56, 0.30, 0.94), vec3(0.86, 0.56, 0.96), smoothstep(0.0, 0.55, x));
+          thinkCol = mix(thinkCol, vec3(0.96, 0.54, 0.68), smoothstep(0.55, 1.0, x));
 
           vec3 baseCol = mix(liveCol, thinkCol, uThink);
 
-          // Compose volumetric light with luminous white silk crest
+          // Compose volumetric light with luminous blush-white silk crest
           vec3 col = baseCol * (broad * 0.68 + core * 0.95);
-          col += mix(cViolet, cLilac, 0.55) * rightRibbon * 0.55;
-          col += vec3(0.88, 0.95, 1.00) * crest * (0.55 + 0.35 * sin(x * 3.5 + uTime * 0.8));
+          col += mix(cOrchid, cBlush, 0.55) * rightRibbon * 0.55;
+          col += vec3(1.00, 0.92, 0.96) * crest * (0.55 + 0.35 * sin(x * 3.5 + uTime * 0.8));
 
           // Ultra-soft fade near top half so stage stays obsidian black
           float topFade = 1.0 - smoothstep(0.36, 0.78, y);
@@ -950,15 +950,15 @@
       const H = window.innerHeight;
       ctx2d.clearRect(0, 0, W, H);
       const g1 = ctx2d.createRadialGradient(W * 0.22, H * 1.02, 10, W * 0.22, H * 0.96, W * 0.55);
-      g1.addColorStop(0, `rgba(30, 120, 255, ${(0.55 + E * 0.35).toFixed(2)})`);
-      g1.addColorStop(0.5, `rgba(88, 204, 255, ${(0.24 + E * 0.2).toFixed(2)})`);
+      g1.addColorStop(0, `rgba(244, 124, 163, ${(0.55 + E * 0.35).toFixed(2)})`);
+      g1.addColorStop(0.5, `rgba(249, 184, 206, ${(0.24 + E * 0.2).toFixed(2)})`);
       g1.addColorStop(1, "rgba(0, 0, 0, 0)");
       ctx2d.fillStyle = g1;
       ctx2d.fillRect(0, H * 0.45, W, H * 0.55);
 
       const g2 = ctx2d.createRadialGradient(W * 0.82, H * 1.02, 10, W * 0.82, H * 0.94, W * 0.52);
-      g2.addColorStop(0, `rgba(175, 140, 255, ${(0.55 + E * 0.35).toFixed(2)})`);
-      g2.addColorStop(0.5, `rgba(110, 95, 255, ${(0.2 + E * 0.18).toFixed(2)})`);
+      g2.addColorStop(0, `rgba(203, 160, 245, ${(0.55 + E * 0.35).toFixed(2)})`);
+      g2.addColorStop(0.5, `rgba(244, 132, 170, ${(0.2 + E * 0.18).toFixed(2)})`);
       g2.addColorStop(1, "rgba(0, 0, 0, 0)");
       ctx2d.fillStyle = g2;
       ctx2d.fillRect(0, H * 0.45, W, H * 0.55);
