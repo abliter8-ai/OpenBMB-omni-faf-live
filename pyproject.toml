@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openbmb-omni-faf-voicesidecar"
+version = "0.1.0"
+description = "Decoupled Token2Wav companion voice sidecar and starter voice pack for MiniCPM-o 5.5 running on Cheblan/faf."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "numpy>=1.24",
+    "soundfile>=0.12",
+    "safetensors>=0.4",
+    "python-multipart>=0.0.9",
+]
+
+[project.optional-dependencies]
+token2wav-py = [
+    "torch>=2.3",
+    "torchaudio>=2.3",
+    "transformers>=5.27.0",
+    "minicpmo-utils>=2.0.5",
+    "onnxruntime>=1.18.0",
+]
+
+[project.scripts]
+faf-voice-sidecar = "sidecar.server:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["sidecar*"]

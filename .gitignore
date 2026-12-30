@@ -1,0 +1,24 @@
+# Large model weights & runtime artifacts
+*.pt
+*.pth
+*.onnx
+*.gguf
+*.bin
+*.faf
+*.tmp
+
+# Python / venv
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+
+# Logs / local env
+*.log
+.env
+.env.*
+.DS_Store
+._*
