@@ -463,8 +463,8 @@
     const src = state.audioCtx.createBufferSource();
     src.buffer = ab;
     src.connect(state.audioCtx.destination);
-    // 320ms initial turn jitter cushion absorbs per-chunk variance so continuous speech never stutters
-    const at = contiguous ? state.playbackEnd : now + 0.32;
+    // 100ms initial turn jitter cushion (native HIP ticks finish in ~600-750ms < 1000ms)
+    const at = contiguous ? state.playbackEnd : now + 0.10;
     src.start(at);
     state.playbackEnd = at + ab.duration;
     state.activeSources.push(src);

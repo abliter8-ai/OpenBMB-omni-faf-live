@@ -560,6 +560,14 @@ class MiniCPMODuplexEngine:
                         n_timesteps=self.n_timesteps,
                     )
                 duplex = MiniCPMODuplex.from_existing_model(model, processor=processor, tokenizer=tokenizer)
+                # Flush first audio chunk as soon as >=3 real speech tokens arrive (3 prefix + 3 speech = 6 > 3 lookahead)
+                duplex.t2w_first_flush_min = 6
+                if self._token2wav_native and hasattr(model.tts, "audio_tokenizer"):
+                    try:
+                        # Pre-warm default voice GPU Flow snapshot so the very first call starts in ~1ms
+                        model.tts.audio_tokenizer.set_stream_cache("british-male.wav")
+                    except Exception:
+                        pass
 
                 # Coalesce consecutive return_logits=False feed() calls (<unit>, <image>, vision,
                 # </image>, <|audio_start|>, audio) into ONE single batched faf_omni_bridge pass

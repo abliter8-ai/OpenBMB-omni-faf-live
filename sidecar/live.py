@@ -382,6 +382,7 @@ def mount_faf_live(
         latest_frame_jpeg: bytes | None = None
         pcm_buf = bytearray()
         duplex_active = False
+        duplex_starting = False
         duplex_step_task: asyncio.Task[Any] | None = None
         pending_text_override: str | None = None
 
@@ -609,10 +610,20 @@ def mount_faf_live(
                     if duplex_engine and duplex_engine.ready:
                         vp = _resolve_voice_file(active_voice)
                         sys_prompt = str(duflex.get("system_prompt") or DEFAULT_SYSTEM_PROMPTS["assistant"])
-                        await asyncio.to_thread(duplex_engine.start_session, vp, sys_prompt)
-                        duplex_active = True
                         pcm_buf.clear()
-                        print(f"[ws] session.start voice={active_voice} video={bool(msg.get('video_enabled'))}", flush=True)
+                        duplex_starting = True
+                        try:
+                            await asyncio.to_thread(duplex_engine.start_session, vp, sys_prompt)
+                            duplex_active = True
+                        finally:
+                            duplex_starting = False
+                        print(f"[ws] session.start voice={active_voice} video={bool(msg.get('video_enabled'))} buffered={len(pcm_buf)}B", flush=True)
+                        # Immediately process if a full 1s chunk already arrived during session startup
+                        if duplex_active and len(pcm_buf) >= 32000 and (duplex_step_task is None or duplex_step_task.done()):
+                            chunk = bytes(pcm_buf[:32000])
+                            del pcm_buf[:32000]
+                            jpeg = latest_frame_jpeg if (latest_frame_ts and (time.time() - latest_frame_ts) < 2.5) else None
+                            duplex_step_task = asyncio.create_task(run_duplex_step(chunk, jpeg, None))
                     await emit_status()
                     await send_json({"type": "state", "state": "listening"})
                 elif mtype == "voice.select":
@@ -642,7 +653,7 @@ def mount_faf_live(
                         await send_json({"type": "telemetry", "telemetry": telemetry})
                 elif mtype == "audio.pcm16":
                     telemetry["audio_chunks_received"] += 1
-                    if duplex_active and duplex_engine and msg.get("data"):
+                    if (duplex_active or duplex_starting) and duplex_engine and msg.get("data"):
                         try:
                             pcm_buf.extend(base64.b64decode(msg["data"]))
                         except Exception:
@@ -651,7 +662,7 @@ def mount_faf_live(
                         if len(pcm_buf) > 64000:
                             del pcm_buf[:-32000]
                         # 1.0 second of 16 kHz mono int16 = 32,000 bytes
-                        if len(pcm_buf) >= 32000 and (duplex_step_task is None or duplex_step_task.done()):
+                        if duplex_active and len(pcm_buf) >= 32000 and (duplex_step_task is None or duplex_step_task.done()):
                             chunk = bytes(pcm_buf[:32000])
                             del pcm_buf[:32000]
                             jpeg = latest_frame_jpeg if (latest_frame_ts and (time.time() - latest_frame_ts) < 2.5) else None
