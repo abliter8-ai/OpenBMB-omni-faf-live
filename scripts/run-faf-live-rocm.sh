@@ -11,9 +11,16 @@ FAF_SERVER_URL="${FAF_SERVER_URL:-http://127.0.0.1:8735}"
 FAF_OMNI_URL="${FAF_OMNI_URL:-http://127.0.0.1:8736}"
 MINICPMO_MODEL_DIR="${MINICPMO_MODEL_DIR:-/models/MiniCPM-o-5_5}"
 
+INVITE_ENV_FILE="${INVITE_ENV_FILE:-${HOME}/.config/faflive/invite.env}"
+ENV_FILE_ARGS=()
+if [[ -f "${INVITE_ENV_FILE}" ]]; then
+  ENV_FILE_ARGS=(--env-file "${INVITE_ENV_FILE}")
+fi
+
 exec podman run --rm --name faf-live-rocm --network host --user 0:0 \
   --device=/dev/kfd --device=/dev/dri --group-add video \
   --security-opt seccomp=unconfined --security-opt label=disable \
+  "${ENV_FILE_ARGS[@]}" \
   -e PYTHONPATH="/sidecar:/pydeps" \
   -e PYTORCH_HIP_ALLOC_CONF="expandable_segments:True,max_split_size_mb:128" \
   -e MIOPEN_FIND_MODE="FAST" \

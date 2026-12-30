@@ -156,12 +156,137 @@ def pcm_f32_to_wav_bytes(pcm: np.ndarray, sr: int = 24000) -> bytes:
     return buf.getvalue()
 
 
+def _make_cf_session_cookie(token: str, expires_at: int) -> str:
+    import hashlib
+    import hmac
+
+    sig = hmac.new(token.encode("utf-8"), f"faf-live:{expires_at}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{expires_at}.{sig}"
+
+
+def _verify_cf_session_cookie(cookie_val: str, token: str, now: float) -> bool:
+    import hashlib
+    import hmac
+
+    if not cookie_val or "." not in cookie_val:
+        return False
+    exp_s, sig = cookie_val.split(".", 1)
+    try:
+        exp = int(exp_s)
+    except ValueError:
+        return False
+    if exp > 0 and now > exp:
+        return False
+    expected = hmac.new(token.encode("utf-8"), f"faf-live:{exp}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
+
+class _CloudflareInviteGateMiddleware:
+    """Gates external Cloudflare Tunnel traffic behind a revocable invite token + HttpOnly cookie.
+
+    Localhost and Tailscale traffic without Cloudflare headers pass through untouched.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        stype = scope.get("type")
+        if stype not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        public_host = os.environ.get("FAF_LIVE_PUBLIC_HOST", "").strip().lower()
+        req_host = headers.get("host", "").split(":", 1)[0].strip().lower()
+        is_cf = bool(headers.get("cf-connecting-ip")) or (bool(public_host) and req_host == public_host)
+        if not is_cf:
+            await self.app(scope, receive, send)
+            return
+
+        import hmac
+        import time
+        from urllib.parse import parse_qs
+
+        token = os.environ.get("FAF_LIVE_INVITE_TOKEN", "").strip()
+        try:
+            expires_at = int(os.environ.get("FAF_LIVE_INVITE_EXPIRES_AT", "0") or "0")
+        except ValueError:
+            expires_at = 0
+        now = time.time()
+
+        # Fail closed if token is missing or expired
+        token_active = bool(token) and (expires_at == 0 or now < expires_at)
+
+        # Parse cookies
+        cookie_val = ""
+        raw_cookie = headers.get("cookie", "")
+        for part in raw_cookie.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "faf_live_session":
+                cookie_val = v
+                break
+
+        path = scope.get("path", "/")
+        qs = parse_qs(scope.get("query_string", b"").decode("latin-1"))
+        invite_param = (qs.get("invite") or [""])[0]
+
+        if stype == "http":
+            if token_active and invite_param and hmac.compare_digest(invite_param, token):
+                signed = _make_cf_session_cookie(token, expires_at)
+                max_age = max(60, int(expires_at - now)) if expires_at > 0 else 86400 * 3
+                cookie_hdr = (
+                    f"faf_live_session={signed}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={max_age}"
+                )
+                await send({
+                    "type": "http.response.start",
+                    "status": 302,
+                    "headers": [
+                        (b"location", b"/"),
+                        (b"set-cookie", cookie_hdr.encode("latin-1")),
+                        (b"cache-control", b"no-store"),
+                    ],
+                })
+                await send({"type": "http.response.body", "body": b""})
+                return
+
+            if not token_active or not _verify_cf_session_cookie(cookie_val, token, now):
+                await send({
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [(b"content-type", b"text/plain; charset=utf-8"), (b"cache-control", b"no-store")],
+                })
+                await send({"type": "http.response.body", "body": b"Invite link required or expired.\n"})
+                return
+
+            # Guest safety rail: block file uploads from external Cloudflare visitors
+            if path in ("/api/voices/upload", "/v1/voices/clone"):
+                await send({
+                    "type": "http.response.start",
+                    "status": 403,
+                    "headers": [(b"content-type", b"application/json")],
+                })
+                await send({"type": "http.response.body", "body": b'{"detail":"Voice uploads disabled on guest preview"}'})
+                return
+
+            await self.app(scope, receive, send)
+            return
+
+        # WebSocket authentication
+        if not token_active or not _verify_cf_session_cookie(cookie_val, token, now):
+            await send({"type": "websocket.close", "code": 4401})
+            return
+
+        await self.app(scope, receive, send)
+
+
 def create_app(
     voices_dir: Path,
     cache_dir: Path,
     backend: VocoderBackend,
 ) -> FastAPI:
-    app = FastAPI(title="openbmb-omni-faf-voicesidecar", version="0.1.0")
+    app = FastAPI(title="openbmb-omni-faf-live", version="0.2.0")
+    app.add_middleware(_CloudflareInviteGateMiddleware)
     voices_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
     custom_dir = cache_dir / "_custom"

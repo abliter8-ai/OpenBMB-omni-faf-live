@@ -367,6 +367,7 @@ def mount_faf_live(
     @router.websocket("/ws/live")
     async def ws_live(ws: WebSocket):
         await ws.accept()
+        is_cf_guest = bool(ws.headers.get("cf-connecting-ip"))
         send_lock = asyncio.Lock()
         active_task: asyncio.Task[Any] | None = None
         active_voice = "british-male"
@@ -488,7 +489,10 @@ def mount_faf_live(
                     "max_tokens": 512,
                 }
                 if include_tools and duflex.get("tools_enabled", True):
-                    payload["tools"] = DEMO_TOOLS
+                    payload["tools"] = [
+                        t for t in DEMO_TOOLS
+                        if not (is_cf_guest and t.get("function", {}).get("name") == "get_fleet_status_summary")
+                    ]
                 return payload
 
             try:
@@ -598,7 +602,14 @@ def mount_faf_live(
         await send_json({"type": "state", "state": "idle"})
         try:
             while True:
-                msg = await ws.receive_json()
+                if is_cf_guest:
+                    try:
+                        msg = await asyncio.wait_for(ws.receive_json(), timeout=300.0)
+                    except asyncio.TimeoutError:
+                        await ws.close(code=1000, reason="Idle timeout")
+                        return
+                else:
+                    msg = await ws.receive_json()
                 mtype = msg.get("type")
                 if mtype == "ping":
                     await send_json({"type": "pong", "telemetry": telemetry})
