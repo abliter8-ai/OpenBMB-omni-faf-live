@@ -27,4 +27,4 @@ exec podman run --rm --name faf-live-rocm --network host --user 0:0 \
   -v "${PYDEPS_DIR}:/pydeps:ro,z" \
   -w /sidecar \
   "${IMAGE}" \
-  python3 -m uvicorn sidecar.server:app --host 127.0.0.1 --port "${PORT}"
+  python3 -m sidecar.server --backend mock --host 127.0.0.1 --port "${PORT}"
