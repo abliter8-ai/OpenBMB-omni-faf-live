@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -207,6 +207,14 @@ def mount_faf_live(
     custom_voices_dir.mkdir(parents=True, exist_ok=True)
     router = APIRouter()
 
+    from sidecar.tools import (
+        LiveToolRegistry,
+        build_duplex_tools_prompt,
+        extract_duplex_tool_calls,
+    )
+
+    tool_registry = LiveToolRegistry(data_dir=voices_dir.parent.parent / "data", probe_fn=_probe_backend)
+
     duplex_engine: Any = None
     if enable_duplex and Path(model_dir).is_dir():
         try:
@@ -294,6 +302,21 @@ def mount_faf_live(
         if not idx.is_file():
             return HTMLResponse("<h1>faf live UI missing</h1>", status_code=503)
         return HTMLResponse(idx.read_text(encoding="utf-8"))
+
+    @router.get("/api/tools")
+    async def api_tools(request: Request):
+        is_cf = bool(request.headers.get("cf-connecting-ip"))
+        schemas = await tool_registry.get_schemas(is_cf_guest=is_cf)
+        return {
+            "count": len(schemas),
+            "tools": [
+                {
+                    "name": (s.get("function") or {}).get("name"),
+                    "description": (s.get("function") or {}).get("description"),
+                }
+                for s in schemas
+            ],
+        }
 
     @router.get("/api/status")
     async def api_status():
@@ -386,6 +409,8 @@ def mount_faf_live(
         duplex_starting = False
         duplex_step_task: asyncio.Task[Any] | None = None
         pending_text_override: str | None = None
+        turn_text_buf = ""
+        turn_tools_fired: set[str] = set()
 
         async def send_json(obj: dict[str, Any]) -> None:
             async with send_lock:
@@ -412,6 +437,7 @@ def mount_faf_live(
 
         async def run_duplex_step(pcm_chunk_bytes: bytes, jpeg_bytes: bytes | None, text_override: str | None) -> None:
             import numpy as np
+            nonlocal turn_text_buf, pending_text_override
 
             try:
                 i16 = np.frombuffer(pcm_chunk_bytes, dtype=np.int16)
@@ -433,18 +459,62 @@ def mount_faf_live(
                     flush=True,
                 )
                 if res["is_listen"]:
+                    turn_text_buf = ""
+                    turn_tools_fired.clear()
                     await send_json({"type": "state", "state": "listening"})
                 else:
                     await send_json({"type": "state", "state": "speaking"})
-                    if res["text"]:
-                        await send_json({"type": "transcript.delta", "role": "assistant", "text": res["text"] + " ", "reasoning": False})
+                    raw_chunk = res["text"] or ""
+                    if raw_chunk:
+                        turn_text_buf = (turn_text_buf + " " + raw_chunk).strip()
+                        display_chunk, _ = extract_duplex_tool_calls(raw_chunk)
+                        if display_chunk:
+                            await send_json({"type": "transcript.delta", "role": "assistant", "text": display_chunk + " ", "reasoning": False})
                     if res["pcm24_bytes"]:
                         await send_json({
                             "type": "audio.pcm24",
                             "sr": 24000,
                             "data": base64.b64encode(res["pcm24_bytes"]).decode("ascii"),
                         })
+
+                    # Live duplex tool-call interceptor: execute any [[TOOL:name {...}]] / <tool_call> tags
+                    if duflex.get("tools_enabled", True) and turn_text_buf:
+                        _, calls = extract_duplex_tool_calls(turn_text_buf)
+                        for idx, (tname, targs) in enumerate(calls):
+                            sig = f"{tname}:{json.dumps(targs, sort_keys=True)}"
+                            if sig in turn_tools_fired:
+                                continue
+                            turn_tools_fired.add(sig)
+                            cid = f"duplex_{int(time.time() * 1000)}_{idx}"
+                            await send_json({"type": "state", "state": "tool_call"})
+                            await send_json({
+                                "type": "tool.call",
+                                "id": cid,
+                                "name": tname,
+                                "arguments": targs,
+                                "silent": duflex.get("role") == "observer",
+                            })
+                            t_res = await tool_registry.execute(
+                                tname,
+                                targs,
+                                faf_url=faf_url,
+                                is_cf_guest=is_cf_guest,
+                                latest_frame_jpeg=latest_frame_jpeg,
+                            )
+                            await send_json({
+                                "type": "tool.result",
+                                "id": cid,
+                                "name": tname,
+                                "result": t_res,
+                            })
+                            pending_text_override = (
+                                f"[Tool {tname} result: {json.dumps(t_res)[:600]}] "
+                                "Share this result concisely with the user in 1-2 natural spoken sentences."
+                            )
+
                     if res.get("end_of_turn"):
+                        turn_text_buf = ""
+                        turn_tools_fired.clear()
                         await send_json({"type": "transcript.done", "role": "assistant", "text": "", "ttft_ms": tim.get("total_ms"), "tok_s": None})
                         await send_json({"type": "state", "state": "listening"})
             except Exception as exc:
@@ -480,6 +550,8 @@ def mount_faf_live(
             if len(history) > 24:
                 del history[:-24]
 
+            chat_tools = await tool_registry.get_schemas(is_cf_guest=is_cf_guest) if duflex.get("tools_enabled", True) else []
+
             def build_payload(include_tools: bool) -> dict[str, Any]:
                 payload: dict[str, Any] = {
                     "model": st["model_id"] or "minicpm-o-5.5",
@@ -488,11 +560,8 @@ def mount_faf_live(
                     "temperature": 0.4,
                     "max_tokens": 512,
                 }
-                if include_tools and duflex.get("tools_enabled", True):
-                    payload["tools"] = [
-                        t for t in DEMO_TOOLS
-                        if not (is_cf_guest and t.get("function", {}).get("name") == "get_fleet_status_summary")
-                    ]
+                if include_tools and chat_tools:
+                    payload["tools"] = chat_tools
                 return payload
 
             try:
@@ -564,7 +633,13 @@ def mount_faf_live(
                                     "arguments": parsed_args,
                                     "silent": duflex.get("role") == "observer",
                                 })
-                                res = await _execute_demo_tool(slot["name"], parsed_args, faf_url)
+                                res = await tool_registry.execute(
+                                    slot["name"],
+                                    parsed_args,
+                                    faf_url=faf_url,
+                                    is_cf_guest=is_cf_guest,
+                                    latest_frame_jpeg=latest_frame_jpeg,
+                                )
                                 await send_json({
                                     "type": "tool.result",
                                     "id": slot["id"],
@@ -621,6 +696,9 @@ def mount_faf_live(
                     if duplex_engine and duplex_engine.ready:
                         vp = _resolve_voice_file(active_voice)
                         sys_prompt = str(duflex.get("system_prompt") or DEFAULT_SYSTEM_PROMPTS["assistant"])
+                        if duflex.get("tools_enabled", True):
+                            schemas = await tool_registry.get_schemas(is_cf_guest=is_cf_guest)
+                            sys_prompt = sys_prompt + build_duplex_tools_prompt(schemas)
                         pcm_buf.clear()
                         duplex_starting = True
                         try:
