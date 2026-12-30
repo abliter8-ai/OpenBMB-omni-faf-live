@@ -100,6 +100,79 @@ class FafLlmRunner:
         arr = np.frombuffer(r.content, dtype=np.uint16).copy()
         return torch.from_numpy(arr).view(torch.bfloat16).view(rows, dim).to(device)
 
+    def token2wav_setup(self, prompt_token: Any, prompt_feat: Any, spk_emb: Any) -> dict[str, Any]:
+        import struct
+
+        pt = np.asarray(prompt_token.detach().cpu() if hasattr(prompt_token, "detach") else prompt_token, dtype=np.int32).reshape(-1)
+        pf = np.asarray(prompt_feat.detach().cpu() if hasattr(prompt_feat, "detach") else prompt_feat, dtype=np.float32).reshape(-1, 80)
+        spk = np.asarray(spk_emb.detach().cpu() if hasattr(spk_emb, "detach") else spk_emb, dtype=np.float32).reshape(192)
+        payload = struct.pack("<ii", int(pt.shape[0]), int(pf.shape[0])) + pt.tobytes() + pf.tobytes() + spk.tobytes()
+        r = self.sess.post(
+            f"{self.url}/v1/omni/token2wav_setup",
+            data=payload,
+            headers={"Content-Type": "application/octet-stream"},
+            timeout=60,
+        )
+        r.raise_for_status()
+        return r.json()
+
+    def token2wav_chunk(self, tokens: list[int], last_chunk: bool = False) -> bytes:
+        arr = np.asarray(tokens, dtype=np.int32).reshape(-1)
+        r = self.sess.post(
+            f"{self.url}/v1/omni/token2wav_chunk?last_chunk={1 if last_chunk else 0}",
+            data=arr.tobytes(),
+            headers={"Content-Type": "application/octet-stream"},
+            timeout=60,
+        )
+        r.raise_for_status()
+        return r.content
+
+
+class FafNativeToken2Wav:
+    """Drop-in Token2wav adapter backed by faf_omni_bridge native HIP Flow + HiFT."""
+
+    def __init__(self, runner: FafLlmRunner, prebaked_dir: Path) -> None:
+        self._runner = runner
+        self._prebaked_dir = prebaked_dir
+        self._profiles: dict[str, dict[str, Any]] = {}
+        self._default_voice = "british-male"
+        self.stream_cache: Any = None
+        self.hift_cache_dict: dict[str, Any] = {}
+
+    def _load_profile(self, prompt_wav: str) -> dict[str, Any]:
+        from safetensors.torch import load_file
+
+        stem = Path(prompt_wav).stem.replace("_6s", "")
+        if stem in self._profiles:
+            return self._profiles[stem]
+        cand = self._prebaked_dir / f"{stem}.safetensors"
+        if not cand.exists():
+            cand = self._prebaked_dir / f"{self._default_voice}.safetensors"
+        if not cand.exists():
+            pts = sorted(self._prebaked_dir.glob("*.safetensors"))
+            if not pts:
+                raise FileNotFoundError(f"No pre-baked voice profiles in {self._prebaked_dir}")
+            cand = pts[0]
+        prof = load_file(str(cand))
+        self._profiles[stem] = prof
+        return prof
+
+    def set_stream_cache(self, prompt_wav: str) -> tuple[Any, dict[str, Any]]:
+        prof = self._load_profile(str(prompt_wav))
+        self.stream_cache = self._runner.token2wav_setup(
+            prof["prompt_token"], prof["prompt_feat"], prof["embedding"]
+        )
+        self.hift_cache_dict = {}
+        return self.stream_cache, self.hift_cache_dict
+
+    def stream(self, tokens: Any, prompt_wav: str, last_chunk: bool = False) -> bytes:
+        tok_list = [int(t) for t in tokens]
+        if not tok_list:
+            return b""
+        if self.stream_cache is None:
+            self.set_stream_cache(prompt_wav)
+        return self._runner.token2wav_chunk(tok_list, last_chunk=bool(last_chunk))
+
     def get_seq_length(self) -> int:
         return self.pos
 
@@ -204,6 +277,7 @@ class MiniCPMODuplexEngine:
                     bridge_health = {}
                 self._vision_native = bool(bridge_health.get("vision_native", False))
                 self._audio_native = bool(bridge_health.get("audio_native", False))
+                self._token2wav_native = bool(bridge_health.get("token2wav_native", False))
 
                 config = AutoConfig.from_pretrained(self.model_dir, trust_remote_code=True)
                 config.init_tts = True
@@ -298,14 +372,18 @@ class MiniCPMODuplexEngine:
                 tokenizer = AutoTokenizer.from_pretrained(self.model_dir, trust_remote_code=True)
                 processor = AutoProcessor.from_pretrained(self.model_dir, trust_remote_code=True)
 
-                t2w_dir = str(Path(self.model_dir) / "assets" / "token2wav_causal_vocoder")
-                if not Path(t2w_dir).is_dir():
-                    t2w_dir = self.model_dir
-                model.init_tts(
-                    model_dir=t2w_dir,
-                    enable_float16=self.enable_float16,
-                    n_timesteps=self.n_timesteps,
-                )
+                prebaked_dir = Path(__file__).resolve().parent.parent / "voices" / "prebaked"
+                if self._token2wav_native and prebaked_dir.is_dir() and any(prebaked_dir.glob("*.safetensors")):
+                    model.tts.audio_tokenizer = FafNativeToken2Wav(runner, prebaked_dir)
+                else:
+                    t2w_dir = str(Path(self.model_dir) / "assets" / "token2wav_causal_vocoder")
+                    if not Path(t2w_dir).is_dir():
+                        t2w_dir = self.model_dir
+                    model.init_tts(
+                        model_dir=t2w_dir,
+                        enable_float16=self.enable_float16,
+                        n_timesteps=self.n_timesteps,
+                    )
                 duplex = MiniCPMODuplex.from_existing_model(model, processor=processor, tokenizer=tokenizer)
 
                 # Coalesce consecutive return_logits=False feed() calls (<unit>, <image>, vision,
@@ -360,7 +438,9 @@ class MiniCPMODuplexEngine:
                 raise
 
     def _warmup_token2wav(self) -> None:
-        """Warm MIOpen conv1d kernels for both streaming and final chunks once at startup (~138ms warm thereafter)."""
+        """Warm MIOpen conv1d kernels for PyTorch Token2Wav (no-op when native HIP Token2Wav is active)."""
+        if getattr(self, "_token2wav_native", False):
+            return
         try:
             import soundfile as sf
 
