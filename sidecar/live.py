@@ -612,6 +612,7 @@ def mount_faf_live(
                         await asyncio.to_thread(duplex_engine.start_session, vp, sys_prompt)
                         duplex_active = True
                         pcm_buf.clear()
+                        print(f"[ws] session.start voice={active_voice} video={bool(msg.get('video_enabled'))}", flush=True)
                     await emit_status()
                     await send_json({"type": "state", "state": "listening"})
                 elif mtype == "voice.select":

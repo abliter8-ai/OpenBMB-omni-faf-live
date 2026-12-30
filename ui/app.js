@@ -497,54 +497,121 @@
     if ("speechSynthesis" in window) window.speechSynthesis.cancel();
   }
 
+  function ensureAudioContext() {
+    if (!state.audioCtx || state.audioCtx.state === "closed") {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) state.audioCtx = new AC();
+    }
+    if (state.audioCtx && state.audioCtx.state === "suspended") {
+      state.audioCtx.resume().catch(() => {});
+    }
+    return state.audioCtx;
+  }
+
   async function startAudio() {
     if (!navigator.mediaDevices?.getUserMedia) return;
     try {
+      const ctx = ensureAudioContext();
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
       state.micStream = stream;
-      const AC = window.AudioContext || window.webkitAudioContext;
-      state.audioCtx = new AC();
-      const src = state.audioCtx.createMediaStreamSource(stream);
-      state.analyser = state.audioCtx.createAnalyser();
+      if (ctx.state === "suspended") {
+        await ctx.resume();
+      }
+      const src = ctx.createMediaStreamSource(stream);
+      state.analyser = ctx.createAnalyser();
       state.analyser.fftSize = 256;
       src.connect(state.analyser);
 
-      if (state.audioCtx.audioWorklet) {
-        await state.audioCtx.audioWorklet.addModule("/static/audio-worklet.js?v=4");
-        const node = new AudioWorkletNode(state.audioCtx, "faf-pcm-capture");
-        let loudStreak = 0;
-        node.port.onmessage = (ev) => {
-          const { pcm, rms } = ev.data;
-          if (!state.micMuted && !state.paused) {
-            state.energy = Math.min(1, rms * 6.5);
-            if (state.duflex.interruption === "instant" && state.callState === "speaking" && rms > 0.18) {
-              loudStreak += 1;
-              if (loudStreak >= 2) {
-                loudStreak = 0;
-                stopSpeech();
-                flushAudioPlayback();
-                wsSend({ type: "barge_in" });
-              }
-            } else {
+      let loudStreak = 0;
+      const handlePcmChunk = (pcmBuf, rms) => {
+        if (!state.micMuted && !state.paused) {
+          state.energy = Math.min(1, rms * 6.5);
+          if (state.duflex.interruption === "instant" && state.callState === "speaking" && rms > 0.18) {
+            loudStreak += 1;
+            if (loudStreak >= 2) {
               loudStreak = 0;
+              stopSpeech();
+              flushAudioPlayback();
+              wsSend({ type: "barge_in" });
             }
-            state.audioSent += 1;
-            el.telAudio.textContent = String(state.audioSent);
-            wsSend({ type: "audio.pcm16", sr: 16000, data: bytesToBase64(pcm) });
+          } else {
+            loudStreak = 0;
           }
-        };
-        src.connect(node);
-        state.workletNode = node;
+          state.audioSent += 1;
+          el.telAudio.textContent = String(state.audioSent);
+          wsSend({ type: "audio.pcm16", sr: 16000, data: bytesToBase64(pcmBuf) });
+        }
+      };
+
+      // Silent sink keeps WebKit/iOS Safari pulling the capture node every render quantum
+      const silentSink = ctx.createGain();
+      silentSink.gain.value = 0;
+      silentSink.connect(ctx.destination);
+
+      let workletOk = false;
+      if (ctx.audioWorklet) {
+        try {
+          await ctx.audioWorklet.addModule("/static/audio-worklet.js?v=5");
+          const node = new AudioWorkletNode(ctx, "faf-pcm-capture");
+          node.port.onmessage = (ev) => handlePcmChunk(ev.data.pcm, ev.data.rms);
+          src.connect(node);
+          node.connect(silentSink);
+          state.workletNode = node;
+          workletOk = true;
+        } catch (wErr) {
+          console.warn("[faf live] AudioWorklet unavailable, falling back to ScriptProcessor:", wErr);
+        }
       }
+
+      if (!workletOk && ctx.createScriptProcessor) {
+        const proc = ctx.createScriptProcessor(4096, 1, 1);
+        const ratio = ctx.sampleRate / 16000;
+        let phase = 0;
+        let outBuf = new Int16Array(1600);
+        let outPos = 0;
+        let rmsSum = 0;
+        let rmsCount = 0;
+        proc.onaudioprocess = (ev) => {
+          const ch = ev.inputBuffer.getChannelData(0);
+          for (let i = 0; i < ch.length; i++) rmsSum += ch[i] * ch[i];
+          rmsCount += ch.length;
+          let pos = phase;
+          while (pos < ch.length) {
+            const s0 = Math.floor(pos);
+            const s1 = Math.min(ch.length, Math.max(s0 + 1, Math.floor(pos + ratio)));
+            let acc = 0;
+            for (let j = s0; j < s1; j++) acc += ch[j];
+            const s = Math.max(-1, Math.min(1, acc / (s1 - s0)));
+            outBuf[outPos++] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+            pos += ratio;
+            if (outPos >= 1600) {
+              const rms = Math.sqrt(rmsSum / Math.max(1, rmsCount));
+              rmsSum = 0;
+              rmsCount = 0;
+              const payload = outBuf;
+              outBuf = new Int16Array(1600);
+              outPos = 0;
+              handlePcmChunk(payload.buffer, rms);
+            }
+          }
+          phase = pos - ch.length;
+        };
+        src.connect(proc);
+        proc.connect(silentSink);
+        state.workletNode = proc;
+      }
+
       // Only run browser SpeechRecognition when backend lacks native audio duplex
       if (!state.lastStatus?.audio_duplex_supported) {
         startSpeechRecognition();
       }
-    } catch (_) {
+    } catch (err) {
+      console.error("[faf live] startAudio failed:", err);
       state.micMuted = true;
       syncControlButtons();
+      showFloatingCaption("Mic unavailable — check browser microphone permission");
     }
   }
 
@@ -695,8 +762,11 @@
 
   // ---------- Call lifecycle ----------
   async function startCall(initialMedia = "none") {
+    // Unlock WebAudio synchronously inside the tap/click gesture (required by iOS Safari)
+    ensureAudioContext();
     state.inCall = true;
     state.paused = false;
+    state.micMuted = false;
     el.body.dataset.inCall = "true";
     el.idleRow.hidden = true;
     el.callRow.hidden = false;
