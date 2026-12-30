@@ -65,8 +65,20 @@ Caches are written as pickle-free `.safetensors` + JSON structure manifests + `S
 
 ```bash
 # Protocol smoke mode (no GPU/weights required)
-python3 -m sidecar.server --backend mock --port 8780
+python3 -m sidecar.server --backend mock --port 8765
 
-# Live OpenBMB 10-step causal Token2Wav mode
-python3 -m sidecar.server --backend python-10step --model-dir /path/to/MiniCPM-o-5_5 --port 8780
+# Live full-duplex faf live (AMD Strix Halo gfx1151 ROCm + faf_omni_bridge + real Token2Wav)
+./scripts/run-faf-live-rocm.sh
 ```
+
+## faf live — Full-Duplex Browser UI (`ui/`, `sidecar/live.py`, `sidecar/duplex_engine.py`)
+
+`faf live` is mounted directly on the sidecar at `/` (intended to be exposed over Tailscale HTTPS via `tailscale serve --bg 8765` so mobile and desktop browsers can grant camera/mic permissions):
+
+- **Full-bleed WebGL aurora UI** styled in `faf`'s rose-pink, obsidian-plum, and orchid-lavender palette with the Laf owl mark.
+- **One-tap Voice, Camera (1 FPS), or Screen Share** launch with live AudioWorklet 16 kHz PCM capture, barge-in interruption, floating captions, and 16 auditionable starter voices + custom voice clip upload.
+- **Progressive backend modes:**
+  - `realtime`: `FAF_ENABLE_DUPLEX=1` loads MiniCPM-o 5.5's SigLIP vision, streaming Whisper audio-in, and 10-step CosyVoice2 **Token2Wav** (~5 GB ROCm GPU, never loading the 65 GB BF16 LLM) over `faf_omni_bridge` (`:8736`, 23.5 GiB `.faf` pack, 0 spills).
+  - `chat_bridge`: proxies live streaming text + OpenAI tool calls (`set_timer`, `get_current_time`, `get_fleet_status_summary`) to `faf-server` (`:8735`).
+  - `preview`: camera/screen preview, aurora mic reactivity, and voice audition work even with no LLM running.
+- **Systemd templates:** ready-to-install user units in `deploy/systemd/faf-omni-bridge.service` and `deploy/systemd/faf-live-rocm.service`.

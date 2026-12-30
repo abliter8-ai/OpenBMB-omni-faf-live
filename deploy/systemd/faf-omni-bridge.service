@@ -1,0 +1,21 @@
+[Unit]
+Description=faf Omni Embedding Bridge (MiniCPM-o 5.5 Qwen3.5-MoE .faf on ROCm)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/podman rm -f faf-omni-bridge
+ExecStart=/usr/bin/podman run --rm --name faf-omni-bridge --network host --user 0:0 \
+  --device=/dev/kfd --device=/dev/dri --group-add video \
+  --security-opt seccomp=unconfined --security-opt label=disable \
+  -v /home/abliter8/faf/fastasfuck:/src:z \
+  -v /home/abliter8/models:/models:z \
+  -w /src \
+  ghcr.io/cheblan/fastasfuck-ci-runner:builder \
+  ./build/prod/faf_omni_bridge /models/minicpm-o-55-faf/weights_t1_q8d_q5g64.faf 8736 32768
+ExecStop=/usr/bin/podman stop -t 10 faf-omni-bridge
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Launch faf live with full ROCm MiniCPM-o 5.5 modality towers + real Token2Wav on AMD Strix Halo (gfx1151).
+set -euo pipefail
+
+REPO_DIR="${REPO_DIR:-/home/abliter8/openbmb-omni-faf-voicesidecar}"
+MODELS_DIR="${MODELS_DIR:-/home/abliter8/models}"
+PYDEPS_DIR="${PYDEPS_DIR:-/home/abliter8/ip650-minicpm-o/pydeps}"
+IMAGE="${IMAGE:-docker.io/kyuz0/vllm-therock-gfx1151:latest}"
+PORT="${PORT:-8765}"
+FAF_SERVER_URL="${FAF_SERVER_URL:-http://127.0.0.1:8735}"
+FAF_OMNI_URL="${FAF_OMNI_URL:-http://127.0.0.1:8736}"
+MINICPMO_MODEL_DIR="${MINICPMO_MODEL_DIR:-/models/MiniCPM-o-5_5}"
+
+exec podman run --rm --name faf-live-rocm --network host --user 0:0 \
+  --device=/dev/kfd --device=/dev/dri --group-add video \
+  --security-opt seccomp=unconfined --security-opt label=disable \
+  -e PYTHONPATH="/sidecar:/pydeps" \
+  -e PYTORCH_HIP_ALLOC_CONF="expandable_segments:True,max_split_size_mb:128" \
+  -e FAF_SERVER_URL="${FAF_SERVER_URL}" \
+  -e FAF_OMNI_URL="${FAF_OMNI_URL}" \
+  -e MINICPMO_MODEL_DIR="${MINICPMO_MODEL_DIR}" \
+  -e FAF_ENABLE_DUPLEX="1" \
+  -e FAF_T2W_STEPS="${FAF_T2W_STEPS:-5}" \
+  -e FAF_T2W_FP16="${FAF_T2W_FP16:-1}" \
+  -v "${REPO_DIR}:/sidecar:z" \
+  -v "${MODELS_DIR}:/models:ro,z" \
+  -v "${PYDEPS_DIR}:/pydeps:ro,z" \
+  -w /sidecar \
+  "${IMAGE}" \
+  python3 -m uvicorn sidecar.server:app --host 127.0.0.1 --port "${PORT}"

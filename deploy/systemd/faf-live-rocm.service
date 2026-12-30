@@ -1,0 +1,14 @@
+[Unit]
+Description=faf live — Full-Duplex MiniCPM-o 5.5 Web UI + ROCm Vision/Audio/Token2Wav Sidecar
+After=network-online.target faf-omni-bridge.service
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/podman rm -f faf-live-rocm
+ExecStart=/home/abliter8/openbmb-omni-faf-voicesidecar/scripts/run-faf-live-rocm.sh
+ExecStop=/usr/bin/podman stop -t 10 faf-live-rocm
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

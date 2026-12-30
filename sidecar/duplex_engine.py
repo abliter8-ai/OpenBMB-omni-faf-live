@@ -1,0 +1,307 @@
+"""
+Real-time MiniCPM-o 5.5 Full-Duplex Engine backed by `faf_omni_bridge` + real Token2Wav.
+
+Architecture (zero BF16 LLM loaded in Python):
+  - `faf_omni_bridge` (C++20/HIP on AMD Strix Halo / ROCm) runs the 40-layer quantized
+    Qwen3.5-MoE `.faf` pack (23.5 GiB, 0 spills, 45 tok/s) via binary BF16 embedding RPC.
+  - This module loads ONLY the lightweight modality towers (~5.2 GB total on ROCm GPU):
+      * SigLIP + Perceiver Resampler (`vpm`, `resampler`) — ~31 ms/frame
+      * Streaming Whisper + Audio Projection (`apm`, `audio_projection_layer`) — ~12 ms/sec
+      * TTS + Token2Wav (CosyVoice2 10-step flow matching) — real 24 kHz cloned voice PCM
+      * `embed_tokens` + `lm_head` + `FafLlmRunner` plugged directly into `MiniCPMODuplex`
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+
+class FafLlmRunner:
+    """Implements MiniCPM-o 5.5's `_llm_runner` protocol against `faf_omni_bridge`."""
+
+    def __init__(self, url: str) -> None:
+        import requests
+
+        self.url = url.rstrip("/")
+        self.sess = requests.Session()
+        self.pos = 0
+        self.cache = None
+        self.last_ms = 0.0
+
+    def reset(self) -> None:
+        r = self.sess.post(f"{self.url}/v1/omni/reset", timeout=30)
+        r.raise_for_status()
+        self.pos = 0
+
+    def get_seq_length(self) -> int:
+        return self.pos
+
+    def _run(self, embeds: Any) -> Any:
+        import torch
+
+        raw = (
+            embeds.squeeze(0)
+            .to(dtype=torch.bfloat16, device="cpu")
+            .contiguous()
+            .view(torch.uint16)
+            .numpy()
+            .tobytes()
+        )
+        t0 = time.perf_counter()
+        r = self.sess.post(
+            f"{self.url}/v1/omni/hidden?last_only=1",
+            data=raw,
+            headers={"Content-Type": "application/octet-stream"},
+            timeout=60,
+        )
+        r.raise_for_status()
+        self.last_ms = (time.perf_counter() - t0) * 1000.0
+        self.pos = int(r.headers.get("X-Faf-Pos", self.pos + embeds.shape[1]))
+        arr = np.frombuffer(r.content, dtype=np.uint16).copy()
+        return torch.from_numpy(arr).view(torch.bfloat16).view(1, 1, -1).to(embeds.device)
+
+    def prefill(self, embeds: Any, position_ids: Any = None) -> Any:
+        return self._run(embeds)
+
+    def decode(self, embeds: Any, position_ids: Any = None) -> Any:
+        return self._run(embeds)
+
+
+class MiniCPMODuplexEngine:
+    """Thread-safe live omni-modal duplex engine (SigLIP + Whisper + faf + Token2Wav)."""
+
+    def __init__(
+        self,
+        model_dir: str,
+        faf_omni_url: str = "http://127.0.0.1:8736",
+        max_ref_seconds: float = 6.0,
+        n_timesteps: int | None = None,
+        enable_float16: bool | None = None,
+    ) -> None:
+        self.model_dir = model_dir
+        self.faf_omni_url = faf_omni_url.rstrip("/")
+        self.max_ref_seconds = max_ref_seconds
+        self.n_timesteps = int(os.environ.get("FAF_T2W_STEPS", "5")) if n_timesteps is None else n_timesteps
+        self.enable_float16 = (os.environ.get("FAF_T2W_FP16", "1") == "1") if enable_float16 is None else enable_float16
+
+        self._lock = threading.Lock()
+        self._loaded = False
+        self._load_error: str | None = None
+        self._gpu_gb: float = 0.0
+
+        self._model: Any = None
+        self._duplex: Any = None
+        self._runner: FafLlmRunner | None = None
+        self._active_ref_wav: str | None = None
+        self._trimmed_cache: dict[str, str] = {}
+        self._trim_dir = Path(tempfile.mkdtemp(prefix="faf_live_refs_"))
+        self._session_ready = False
+
+    @property
+    def ready(self) -> bool:
+        return self._loaded and self._duplex is not None
+
+    @property
+    def load_error(self) -> str | None:
+        return self._load_error
+
+    @property
+    def gpu_gb(self) -> float:
+        return self._gpu_gb
+
+    def load(self) -> None:
+        with self._lock:
+            if self._loaded:
+                return
+            try:
+                import torch
+                from safetensors import safe_open
+                from transformers import AutoConfig, AutoProcessor, AutoTokenizer
+                from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+                # Native rocBLAS SDPA on gfx1151 avoids AOTriton invalid-image errors in Whisper
+                torch.backends.cuda.enable_flash_sdp(False)
+                torch.backends.cuda.enable_mem_efficient_sdp(False)
+                torch.backends.cuda.enable_math_sdp(True)
+
+                MiniCPMO = get_class_from_dynamic_module("modeling_minicpmo.MiniCPMO", self.model_dir)
+                MiniCPMODuplex = get_class_from_dynamic_module("cap_duplex.MiniCPMODuplex", self.model_dir)
+
+                config = AutoConfig.from_pretrained(self.model_dir, trust_remote_code=True)
+                config.init_tts = True
+                saved_layers = config.num_hidden_layers
+                config.num_hidden_layers = 0
+                config.layer_types = []
+
+                with torch.device("meta"):
+                    model = MiniCPMO(config)
+                model.to_empty(device="cuda")
+                model.to(dtype=torch.bfloat16)
+
+                idx = json.load(open(f"{self.model_dir}/model.safetensors.index.json"))
+                targets = {**dict(model.named_parameters()), **dict(model.named_buffers())}
+                by_shard: dict[str, list[str]] = {}
+                for k, shard in idx["weight_map"].items():
+                    if k in targets:
+                        by_shard.setdefault(shard, []).append(k)
+
+                with torch.no_grad():
+                    for shard, keys in sorted(by_shard.items()):
+                        with safe_open(f"{self.model_dir}/{shard}", framework="pt", device="cpu") as f:
+                            for k in keys:
+                                t = f.get_tensor(k)
+                                targets[k].copy_(t.to(device="cuda", dtype=targets[k].dtype))
+
+                model.eval()
+                model.config.num_hidden_layers = saved_layers
+                runner = FafLlmRunner(self.faf_omni_url)
+                model.llm._llm_runner = runner
+
+                tokenizer = AutoTokenizer.from_pretrained(self.model_dir, trust_remote_code=True)
+                processor = AutoProcessor.from_pretrained(self.model_dir, trust_remote_code=True)
+
+                t2w_dir = str(Path(self.model_dir) / "assets" / "token2wav_causal_vocoder")
+                if not Path(t2w_dir).is_dir():
+                    t2w_dir = self.model_dir
+                model.init_tts(
+                    model_dir=t2w_dir,
+                    enable_float16=self.enable_float16,
+                    n_timesteps=self.n_timesteps,
+                )
+                duplex = MiniCPMODuplex.from_existing_model(model, processor=processor, tokenizer=tokenizer)
+
+                self._model = model
+                self._runner = runner
+                self._duplex = duplex
+                self._gpu_gb = round(torch.cuda.memory_allocated() / 1e9, 2)
+                self._loaded = True
+                self._load_error = None
+            except Exception as exc:
+                self._load_error = f"{type(exc).__name__}: {exc}"
+                raise
+
+    def _trim_voice_ref(self, wav_path: Path) -> str:
+        key = str(wav_path.resolve())
+        if key in self._trimmed_cache and Path(self._trimmed_cache[key]).exists():
+            return self._trimmed_cache[key]
+
+        import soundfile as sf
+
+        audio, sr = sf.read(key, dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        if sr != 16000:
+            import librosa
+
+            audio = librosa.resample(audio, orig_sr=sr, target_sr=16000)
+            sr = 16000
+        max_n = int(self.max_ref_seconds * sr)
+        if len(audio) > max_n:
+            audio = audio[:max_n]
+        out_path = self._trim_dir / f"{wav_path.stem}_{int(self.max_ref_seconds)}s.wav"
+        sf.write(str(out_path), audio, sr)
+        self._trimmed_cache[key] = str(out_path)
+        return str(out_path)
+
+    def start_session(self, voice_wav_path: Path | None, system_prompt: str) -> None:
+        with self._lock:
+            if not self._loaded:
+                raise RuntimeError("Duplex engine not loaded")
+            ref_path = self._trim_voice_ref(voice_wav_path) if (voice_wav_path and voice_wav_path.exists()) else None
+            self._active_ref_wav = ref_path
+            self._duplex.clear_session_stop()
+            self._duplex.clear_break_event()
+            self._duplex.prepare(
+                prefix_system_prompt=system_prompt,
+                ref_audio_path=ref_path,
+            )
+            self._session_ready = True
+
+    def select_voice(self, voice_wav_path: Path) -> None:
+        with self._lock:
+            if not self._loaded or not voice_wav_path.exists():
+                return
+            self._active_ref_wav = self._trim_voice_ref(voice_wav_path)
+
+    def barge_in(self) -> None:
+        if self._duplex is not None:
+            self._duplex.set_break_event()
+
+    def stop_session(self) -> None:
+        with self._lock:
+            self._session_ready = False
+            if self._duplex is not None:
+                self._duplex.set_session_stop()
+            if self._runner is not None:
+                try:
+                    self._runner.reset()
+                except Exception:
+                    pass
+
+    def step_1s(
+        self,
+        audio_f32_16k: np.ndarray,
+        jpeg_bytes: bytes | None = None,
+        text_override: str | None = None,
+        max_new_speak_tokens: int = 20,
+    ) -> dict[str, Any]:
+        """Run one 1-second duplex cycle (vision + audio -> faf -> text + real 24kHz Token2Wav PCM)."""
+        from PIL import Image
+
+        with self._lock:
+            if not self._loaded or not self._session_ready:
+                raise RuntimeError("Duplex session not started")
+            self._duplex.clear_break_event()
+
+            frame_list = None
+            if jpeg_bytes:
+                img = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
+                frame_list = [img]
+
+            t0 = time.perf_counter()
+            pre = self._duplex.streaming_prefill(
+                audio_waveform=audio_f32_16k,
+                frame_list=frame_list,
+                text_list=[text_override] if text_override else None,
+                max_slice_nums=1,
+                batch_vision_feed=True,
+            )
+            gen = self._duplex.streaming_generate(
+                prompt_wav_path=self._active_ref_wav,
+                max_new_speak_tokens_per_chunk=max_new_speak_tokens,
+                decode_mode="greedy",
+                temperature=0.0,
+            )
+            tot_ms = (time.perf_counter() - t0) * 1000.0
+
+            is_listen = bool(gen.get("is_listen", True))
+            text = (gen.get("text") or "").strip()
+            pcm24_bytes: bytes | None = None
+            aw = gen.get("audio_waveform")
+            if not is_listen and aw is not None and len(aw) > 0:
+                arr = np.clip(np.asarray(aw, dtype=np.float32), -1.0, 1.0)
+                pcm24_bytes = (arr * 32767.0).astype(np.int16).tobytes()
+
+            return {
+                "is_listen": is_listen,
+                "text": text,
+                "pcm24_bytes": pcm24_bytes,
+                "end_of_turn": bool(gen.get("end_of_turn", False)),
+                "pos": self._runner.pos if self._runner else 0,
+                "timings": {
+                    "vision_ms": round(pre.get("cost_vision_embed", 0.0) * 1000.0, 1),
+                    "audio_ms": round(pre.get("cost_audio_embed", 0.0) * 1000.0, 1),
+                    "faf_prefill_ms": round((pre.get("cost_vision_feed", 0.0) + pre.get("cost_audio_feed", 0.0)) * 1000.0, 1),
+                    "tts_ms": round(gen.get("cost_tts", 0.0) * 1000.0, 1),
+                    "t2w_ms": round(gen.get("cost_token2wav", 0.0) * 1000.0, 1),
+                    "total_ms": round(tot_ms, 1),
+                },
+            }

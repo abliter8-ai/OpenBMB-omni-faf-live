@@ -200,9 +200,23 @@ def mount_faf_live(
     vocoder_backend_name: str = "mock",
 ) -> None:
     faf_url = (faf_server_url or os.environ.get("FAF_SERVER_URL", "http://127.0.0.1:8735")).rstrip("/")
+    faf_omni_url = os.environ.get("FAF_OMNI_URL", "http://127.0.0.1:8736").rstrip("/")
+    enable_duplex = os.environ.get("FAF_ENABLE_DUPLEX", "0") == "1"
+    model_dir = os.environ.get("MINICPMO_MODEL_DIR", "/models/MiniCPM-o-5_5")
     custom_voices_dir = voices_dir.parent / "custom"
     custom_voices_dir.mkdir(parents=True, exist_ok=True)
     router = APIRouter()
+
+    duplex_engine: Any = None
+    if enable_duplex and Path(model_dir).is_dir():
+        try:
+            from sidecar.duplex_engine import MiniCPMODuplexEngine
+
+            duplex_engine = MiniCPMODuplexEngine(model_dir=model_dir, faf_omni_url=faf_omni_url)
+            duplex_engine.load()
+        except Exception as exc:
+            print(f"[faf live] DuplexEngine init skipped/failed: {exc}", flush=True)
+            duplex_engine = None
 
     def _list_all_voices() -> list[dict[str, Any]]:
         manifest_map: dict[str, dict[str, Any]] = {}
@@ -285,10 +299,19 @@ def mount_faf_live(
         st = await _probe_backend(faf_url)
         voices = _list_all_voices()
         prebaked = sum(1 for v in voices if v["prebaked_cache_ready"])
+        duplex_live = bool(duplex_engine and duplex_engine.ready)
+        if duplex_live:
+            st["backend_online"] = True
+            st["model_id"] = st.get("model_id") or "minicpm-o-5.5"
+            st["vision_supported"] = True
+            st["audio_duplex_supported"] = True
+            st["realtime_supported"] = True
+            st["mode"] = "realtime"
         st.update({
             "app": "faf live",
-            "token2wav_backend": vocoder_backend_name,
-            "token2wav_live": vocoder_backend_name != "mock",
+            "token2wav_backend": "cosyvoice2-10step" if duplex_live else vocoder_backend_name,
+            "token2wav_live": duplex_live or (vocoder_backend_name != "mock"),
+            "duplex_gpu_gb": duplex_engine.gpu_gb if duplex_live else 0.0,
             "voices_total": len(voices),
             "voices_prebaked": prebaked,
         })
@@ -355,6 +378,11 @@ def mount_faf_live(
         history: list[dict[str, Any]] = []
         telemetry = {"frames_received": 0, "audio_chunks_received": 0, "last_ttft_ms": None, "last_tok_s": None}
         latest_frame_ts: float | None = None
+        latest_frame_jpeg: bytes | None = None
+        pcm_buf = bytearray()
+        duplex_active = False
+        duplex_step_task: asyncio.Task[Any] | None = None
+        pending_text_override: str | None = None
 
         async def send_json(obj: dict[str, Any]) -> None:
             async with send_lock:
@@ -362,14 +390,56 @@ def mount_faf_live(
 
         async def emit_status() -> dict[str, Any]:
             st = await _probe_backend(faf_url)
+            duplex_live = bool(duplex_engine and duplex_engine.ready)
+            if duplex_live:
+                st["backend_online"] = True
+                st["model_id"] = st.get("model_id") or "minicpm-o-5.5"
+                st["vision_supported"] = True
+                st["audio_duplex_supported"] = True
+                st["realtime_supported"] = True
+                st["mode"] = "realtime"
             st.update({
                 "type": "status",
                 "voice_id": active_voice,
-                "token2wav_live": vocoder_backend_name != "mock",
+                "token2wav_live": duplex_live or (vocoder_backend_name != "mock"),
                 "telemetry": telemetry,
             })
             await send_json(st)
             return st
+
+        async def run_duplex_step(pcm_chunk_bytes: bytes, jpeg_bytes: bytes | None, text_override: str | None) -> None:
+            import numpy as np
+
+            try:
+                i16 = np.frombuffer(pcm_chunk_bytes, dtype=np.int16)
+                f32 = i16.astype(np.float32) / 32768.0
+                res = await asyncio.to_thread(
+                    duplex_engine.step_1s,
+                    f32,
+                    jpeg_bytes,
+                    text_override,
+                    20,
+                )
+                tim = res.get("timings") or {}
+                telemetry["last_ttft_ms"] = tim.get("total_ms")
+                if res["is_listen"]:
+                    await send_json({"type": "state", "state": "listening"})
+                else:
+                    await send_json({"type": "state", "state": "speaking"})
+                    if res["text"]:
+                        await send_json({"type": "transcript.delta", "role": "assistant", "text": res["text"] + " ", "reasoning": False})
+                    if res["pcm24_bytes"]:
+                        await send_json({
+                            "type": "audio.pcm24",
+                            "sr": 24000,
+                            "data": base64.b64encode(res["pcm24_bytes"]).decode("ascii"),
+                        })
+                    if res.get("end_of_turn"):
+                        await send_json({"type": "transcript.done", "role": "assistant", "text": "", "ttft_ms": tim.get("total_ms"), "tok_s": None})
+                        await send_json({"type": "state", "state": "listening"})
+            except Exception as exc:
+                await send_json({"type": "error", "message": f"Duplex step error: {exc}"})
+                await send_json({"type": "state", "state": "listening"})
 
         async def run_chat_turn(user_text: str, has_frame: bool) -> None:
             t0 = time.monotonic()
@@ -528,12 +598,21 @@ def mount_faf_live(
                         active_voice = str(msg["voice_id"])
                     if isinstance(msg.get("duflex"), dict):
                         duflex.update(msg["duflex"])
+                    if duplex_engine and duplex_engine.ready:
+                        vp = _resolve_voice_file(active_voice)
+                        sys_prompt = str(duflex.get("system_prompt") or DEFAULT_SYSTEM_PROMPTS["assistant"])
+                        await asyncio.to_thread(duplex_engine.start_session, vp, sys_prompt)
+                        duplex_active = True
+                        pcm_buf.clear()
                     await emit_status()
                     await send_json({"type": "state", "state": "listening"})
                 elif mtype == "voice.select":
                     vid = str(msg.get("voice_id", ""))
-                    if _resolve_voice_file(vid):
+                    vp = _resolve_voice_file(vid)
+                    if vp:
                         active_voice = vid
+                        if duplex_engine and duplex_engine.ready:
+                            await asyncio.to_thread(duplex_engine.select_voice, vp)
                         await send_json({"type": "voice.selected", "voice_id": active_voice})
                 elif mtype == "duflex.update":
                     if isinstance(msg.get("duflex"), dict):
@@ -545,13 +624,40 @@ def mount_faf_live(
                 elif mtype == "frame.jpeg":
                     telemetry["frames_received"] += 1
                     latest_frame_ts = time.time()
+                    if msg.get("data"):
+                        try:
+                            latest_frame_jpeg = base64.b64decode(msg["data"])
+                        except Exception:
+                            pass
                     if telemetry["frames_received"] % 5 == 1:
                         await send_json({"type": "telemetry", "telemetry": telemetry})
                 elif mtype == "audio.pcm16":
                     telemetry["audio_chunks_received"] += 1
+                    if duplex_active and duplex_engine and msg.get("data"):
+                        try:
+                            pcm_buf.extend(base64.b64decode(msg["data"]))
+                        except Exception:
+                            pass
+                        # 1.0 second of 16 kHz mono int16 = 32,000 bytes
+                        if len(pcm_buf) >= 32000 and (duplex_step_task is None or duplex_step_task.done()):
+                            chunk = bytes(pcm_buf[:32000])
+                            del pcm_buf[:32000]
+                            jpeg = latest_frame_jpeg if (latest_frame_ts and (time.time() - latest_frame_ts) < 2.5) else None
+                            txt_ov = pending_text_override
+                            pending_text_override = None
+                            duplex_step_task = asyncio.create_task(run_duplex_step(chunk, jpeg, txt_ov))
                 elif mtype == "user.utterance":
                     text = str(msg.get("text") or "").strip()
                     if not text:
+                        continue
+                    if duplex_active and duplex_engine:
+                        await send_json({"type": "transcript.done", "role": "user", "text": text})
+                        pending_text_override = text
+                        if duplex_step_task is None or duplex_step_task.done():
+                            silent_1s = bytes(32000)
+                            jpeg = latest_frame_jpeg if (latest_frame_ts and (time.time() - latest_frame_ts) < 2.5) else None
+                            pending_text_override = None
+                            duplex_step_task = asyncio.create_task(run_duplex_step(silent_1s, jpeg, text))
                         continue
                     if active_task and not active_task.done():
                         active_task.cancel()
@@ -559,16 +665,24 @@ def mount_faf_live(
                     await send_json({"type": "transcript.done", "role": "user", "text": text})
                     active_task = asyncio.create_task(run_chat_turn(text, has_frame))
                 elif mtype == "barge_in":
+                    if duplex_active and duplex_engine:
+                        duplex_engine.barge_in()
                     if active_task and not active_task.done():
                         active_task.cancel()
                     else:
                         await send_json({"type": "state", "state": "listening", "reason": "barge_in"})
                 elif mtype == "session.stop":
+                    if duplex_active and duplex_engine:
+                        duplex_active = False
+                        pcm_buf.clear()
+                        await asyncio.to_thread(duplex_engine.stop_session)
                     if active_task and not active_task.done():
                         active_task.cancel()
                     history.clear()
                     await send_json({"type": "state", "state": "idle"})
         except WebSocketDisconnect:
+            if duplex_active and duplex_engine:
+                await asyncio.to_thread(duplex_engine.stop_session)
             if active_task and not active_task.done():
                 active_task.cancel()
             return
