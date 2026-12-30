@@ -127,6 +127,39 @@ class FafLlmRunner:
         r.raise_for_status()
         return r.content
 
+    def get_seq_length(self) -> int:
+        return self.pos
+
+    def _run(self, embeds: Any) -> Any:
+        import torch
+
+        raw = (
+            embeds.squeeze(0)
+            .to(dtype=torch.bfloat16, device="cpu")
+            .contiguous()
+            .view(torch.uint16)
+            .numpy()
+            .tobytes()
+        )
+        t0 = time.perf_counter()
+        r = self.sess.post(
+            f"{self.url}/v1/omni/hidden?last_only=1",
+            data=raw,
+            headers={"Content-Type": "application/octet-stream"},
+            timeout=60,
+        )
+        r.raise_for_status()
+        self.last_ms = (time.perf_counter() - t0) * 1000.0
+        self.pos = int(r.headers.get("X-Faf-Pos", self.pos + embeds.shape[1]))
+        arr = np.frombuffer(r.content, dtype=np.uint16).copy()
+        return torch.from_numpy(arr).view(torch.bfloat16).view(1, 1, -1).to(embeds.device)
+
+    def prefill(self, embeds: Any, position_ids: Any = None) -> Any:
+        return self._run(embeds)
+
+    def decode(self, embeds: Any, position_ids: Any = None) -> Any:
+        return self._run(embeds)
+
 
 class FafNativeToken2Wav:
     """Drop-in Token2wav adapter backed by faf_omni_bridge native HIP Flow + HiFT."""
@@ -172,39 +205,6 @@ class FafNativeToken2Wav:
         if self.stream_cache is None:
             self.set_stream_cache(prompt_wav)
         return self._runner.token2wav_chunk(tok_list, last_chunk=bool(last_chunk))
-
-    def get_seq_length(self) -> int:
-        return self.pos
-
-    def _run(self, embeds: Any) -> Any:
-        import torch
-
-        raw = (
-            embeds.squeeze(0)
-            .to(dtype=torch.bfloat16, device="cpu")
-            .contiguous()
-            .view(torch.uint16)
-            .numpy()
-            .tobytes()
-        )
-        t0 = time.perf_counter()
-        r = self.sess.post(
-            f"{self.url}/v1/omni/hidden?last_only=1",
-            data=raw,
-            headers={"Content-Type": "application/octet-stream"},
-            timeout=60,
-        )
-        r.raise_for_status()
-        self.last_ms = (time.perf_counter() - t0) * 1000.0
-        self.pos = int(r.headers.get("X-Faf-Pos", self.pos + embeds.shape[1]))
-        arr = np.frombuffer(r.content, dtype=np.uint16).copy()
-        return torch.from_numpy(arr).view(torch.bfloat16).view(1, 1, -1).to(embeds.device)
-
-    def prefill(self, embeds: Any, position_ids: Any = None) -> Any:
-        return self._run(embeds)
-
-    def decode(self, embeds: Any, position_ids: Any = None) -> Any:
-        return self._run(embeds)
 
 
 class MiniCPMODuplexEngine:
@@ -368,6 +368,23 @@ class MiniCPMODuplexEngine:
                         return [[emb]]
 
                     model.get_audio_embedding_streaming = native_get_audio_embedding_streaming
+
+                    def native_get_audio_embedding(data, chunk_length=-1, dummy=True):
+                        wavforms = data.get("audio_features", [])
+                        if len(wavforms) == 0:
+                            return [[]]
+                        device = model.llm.model.embed_tokens.weight.device
+                        lens_raw = data.get("audio_feature_lens", [])
+                        out_batch = []
+                        for bi, mel in enumerate(wavforms):
+                            t_valid = int(lens_raw[bi][0]) if (bi < len(lens_raw) and len(lens_raw[bi]) > 0) else int(mel.shape[-1])
+                            mel_slice = mel[:, :t_valid]
+                            emb = runner.encode_audio(mel_slice, prefix_trim=0, suffix_trim=0, reset=True, device=device)
+                            out_batch.append([emb])
+                        model.audio_past_key_values = None
+                        return out_batch
+
+                    model.get_audio_embedding = native_get_audio_embedding
 
                 tokenizer = AutoTokenizer.from_pretrained(self.model_dir, trust_remote_code=True)
                 processor = AutoProcessor.from_pretrained(self.model_dir, trust_remote_code=True)
