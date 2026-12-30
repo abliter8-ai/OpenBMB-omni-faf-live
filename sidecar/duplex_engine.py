@@ -89,8 +89,8 @@ class MiniCPMODuplexEngine:
         self.model_dir = model_dir
         self.faf_omni_url = faf_omni_url.rstrip("/")
         self.max_ref_seconds = max_ref_seconds
-        self.n_timesteps = int(os.environ.get("FAF_T2W_STEPS", "5")) if n_timesteps is None else n_timesteps
-        self.enable_float16 = (os.environ.get("FAF_T2W_FP16", "1") == "1") if enable_float16 is None else enable_float16
+        self.n_timesteps = int(os.environ.get("FAF_T2W_STEPS", "10")) if n_timesteps is None else n_timesteps
+        self.enable_float16 = (os.environ.get("FAF_T2W_FP16", "0") == "1") if enable_float16 is None else enable_float16
 
         self._lock = threading.Lock()
         self._loaded = False
@@ -141,10 +141,9 @@ class MiniCPMODuplexEngine:
                 config.num_hidden_layers = 0
                 config.layer_types = []
 
-                with torch.device("meta"):
-                    model = MiniCPMO(config)
-                model.to_empty(device="cuda")
-                model.to(dtype=torch.bfloat16)
+                # Instantiate directly (NOT meta+to_empty) so non-persistent RoPE inv_freq
+                # buffers inside model.tts are properly initialized! (num_hidden_layers=0 keeps LLM unallocated.)
+                model = MiniCPMO(config)
 
                 idx = json.load(open(f"{self.model_dir}/model.safetensors.index.json"))
                 targets = {**dict(model.named_parameters()), **dict(model.named_buffers())}
@@ -158,8 +157,9 @@ class MiniCPMODuplexEngine:
                         with safe_open(f"{self.model_dir}/{shard}", framework="pt", device="cpu") as f:
                             for k in keys:
                                 t = f.get_tensor(k)
-                                targets[k].copy_(t.to(device="cuda", dtype=targets[k].dtype))
+                                targets[k].copy_(t.to(dtype=targets[k].dtype))
 
+                model.to(device="cuda", dtype=torch.bfloat16)
                 model.eval()
                 model.config.num_hidden_layers = saved_layers
                 runner = FafLlmRunner(self.faf_omni_url)

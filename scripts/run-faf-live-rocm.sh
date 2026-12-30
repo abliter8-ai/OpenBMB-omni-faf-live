@@ -21,8 +21,8 @@ exec podman run --rm --name faf-live-rocm --network host --user 0:0 \
   -e FAF_OMNI_URL="${FAF_OMNI_URL}" \
   -e MINICPMO_MODEL_DIR="${MINICPMO_MODEL_DIR}" \
   -e FAF_ENABLE_DUPLEX="1" \
-  -e FAF_T2W_STEPS="${FAF_T2W_STEPS:-5}" \
-  -e FAF_T2W_FP16="${FAF_T2W_FP16:-1}" \
+  -e FAF_T2W_STEPS="${FAF_T2W_STEPS:-10}" \
+  -e FAF_T2W_FP16="${FAF_T2W_FP16:-0}" \
   -v "${REPO_DIR}:/sidecar:z" \
   -v "${MODELS_DIR}:/models:ro,z" \
   -v "${PYDEPS_DIR}:/pydeps:ro,z" \

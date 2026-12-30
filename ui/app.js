@@ -450,7 +450,7 @@
     src.buffer = ab;
     src.connect(state.audioCtx.destination);
     const now = state.audioCtx.currentTime;
-    const at = Math.max(now + 0.02, state.playbackEnd);
+    const at = state.playbackEnd > now + 0.01 ? state.playbackEnd : now + 0.14;
     src.start(at);
     state.playbackEnd = at + ab.duration;
     state.activeSources.push(src);
