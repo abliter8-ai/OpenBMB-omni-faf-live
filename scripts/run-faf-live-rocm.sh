@@ -16,6 +16,7 @@ exec podman run --rm --name faf-live-rocm --network host --user 0:0 \
   --security-opt seccomp=unconfined --security-opt label=disable \
   -e PYTHONPATH="/sidecar:/pydeps" \
   -e PYTORCH_HIP_ALLOC_CONF="expandable_segments:True,max_split_size_mb:128" \
+  -e MIOPEN_FIND_MODE="FAST" \
   -e FAF_SERVER_URL="${FAF_SERVER_URL}" \
   -e FAF_OMNI_URL="${FAF_OMNI_URL}" \
   -e MINICPMO_MODEL_DIR="${MINICPMO_MODEL_DIR}" \

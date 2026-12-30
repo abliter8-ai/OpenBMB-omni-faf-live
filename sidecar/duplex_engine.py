@@ -178,15 +178,61 @@ class MiniCPMODuplexEngine:
                 )
                 duplex = MiniCPMODuplex.from_existing_model(model, processor=processor, tokenizer=tokenizer)
 
+                # Coalesce consecutive return_logits=False feed() calls (e.g. <unit>, <image>, vision,
+                # </image>, <|audio_start|>, audio) into ONE single batched faf_omni_bridge prefill pass!
+                orig_feed = duplex.decoder.feed
+                pending_embeds: list[Any] = []
+
+                def coalesced_feed(embeds, return_logits=False, canvas_position_ids=None):
+                    if not return_logits and not duplex.decoder.canvas_enabled:
+                        pending_embeds.append(embeds)
+                        return None
+                    if pending_embeds:
+                        pending_embeds.append(embeds)
+                        merged = torch.cat(pending_embeds, dim=0)
+                        pending_embeds.clear()
+                        return orig_feed(merged, return_logits=return_logits, canvas_position_ids=canvas_position_ids)
+                    return orig_feed(embeds, return_logits=return_logits, canvas_position_ids=canvas_position_ids)
+
+                duplex.decoder.feed = coalesced_feed
+                orig_reset = duplex.decoder.reset
+
+                def coalesced_reset():
+                    pending_embeds.clear()
+                    return orig_reset()
+
+                duplex.decoder.reset = coalesced_reset
+
                 self._model = model
                 self._runner = runner
                 self._duplex = duplex
+                self._warmup_token2wav()
                 self._gpu_gb = round(torch.cuda.memory_allocated() / 1e9, 2)
                 self._loaded = True
                 self._load_error = None
             except Exception as exc:
                 self._load_error = f"{type(exc).__name__}: {exc}"
                 raise
+
+    def _warmup_token2wav(self) -> None:
+        """Warm MIOpen conv1d kernels for both streaming and final chunks once at startup (~138ms warm thereafter)."""
+        try:
+            import soundfile as sf
+
+            t2w = getattr(getattr(self._model, "tts", None), "audio_tokenizer", None)
+            if t2w is None:
+                return
+            warm_wav = str(self._trim_dir / "_warmup_ref_2s.wav")
+            if not Path(warm_wav).exists():
+                t = np.linspace(0.0, 2.0, 32000, dtype=np.float32)
+                sf.write(warm_wav, (0.05 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32), 16000)
+            t2w.set_stream_cache(warm_wav)
+            dummy_toks = [100 + (i * 17) % 4000 for i in range(25)]
+            t2w.stream(dummy_toks, warm_wav, last_chunk=False)
+            t2w.stream(dummy_toks, warm_wav, last_chunk=False)
+            t2w.stream(dummy_toks, warm_wav, last_chunk=True)
+        except Exception as exc:
+            print(f"[faf live] Token2Wav warmup skipped: {exc}", flush=True)
 
     def _trim_voice_ref(self, wav_path: Path) -> str:
         key = str(wav_path.resolve())
