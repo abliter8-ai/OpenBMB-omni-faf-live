@@ -151,6 +151,45 @@ class FafLlmRunner:
         hs = torch.from_numpy(arr).view(torch.bfloat16).view(1, t_new, -1).to(embeds.device)
         return hs, pos
 
+    def tts_generate_chunk(
+        self,
+        embeds: Any,
+        *,
+        reset: bool = False,
+        max_new: int = 26,
+        min_new: int = 0,
+        eos_id: int = 6561,
+        temp: float = 0.8,
+        rep_pen: float = 1.05,
+        force_no_stop: bool = False,
+    ) -> tuple[Any, int]:
+        import torch
+
+        raw = (
+            embeds.squeeze(0)
+            .to(dtype=torch.bfloat16, device="cpu")
+            .contiguous()
+            .view(torch.uint16)
+            .numpy()
+            .tobytes()
+        )
+        q = (
+            f"reset={1 if reset else 0}&max_new={int(max_new)}&min_new={int(min_new)}"
+            f"&eos={int(eos_id)}&temp={float(temp):.4f}&rep_pen={float(rep_pen):.4f}"
+            f"&force_no_stop={1 if force_no_stop else 0}"
+        )
+        r = self.sess.post(
+            f"{self.url}/v1/omni/tts_generate_chunk?{q}",
+            data=raw,
+            headers={"Content-Type": "application/octet-stream"},
+            timeout=60,
+        )
+        r.raise_for_status()
+        pos = int(r.headers.get("X-Tts-Pos", 0))
+        arr = np.frombuffer(r.content, dtype=np.int32).copy()
+        toks = torch.from_numpy(arr).to(device=embeds.device, dtype=torch.long).view(1, -1, 1)
+        return toks, pos
+
     def get_seq_length(self) -> int:
         return self.pos
 
@@ -396,6 +435,42 @@ class MiniCPMODuplexEngine:
                     orig_tts_cfg = model.tts.model.config
                     orig_tts_cfg.num_hidden_layers = saved_tts_layers
                     model.tts.model = _FafTtsLlamaProxy(orig_tts_cfg)
+
+                    class _FafTtsRunner:
+                        def generate_chunk(
+                            self,
+                            tts_module: Any,
+                            *,
+                            inputs_embeds: Any,
+                            temperature: Any,
+                            repetition_penalty: float = 1.05,
+                            eos_token: Any = 6561,
+                            force_no_stop: bool = False,
+                            max_new_token: int = 26,
+                            min_new_tokens: int = 0,
+                            past_key_values: Any = None,
+                            logits_processors: Any = None,
+                            text_start_pos: Any = None,
+                        ) -> tuple[Any, Any]:
+                            do_reset = (
+                                past_key_values is None
+                                or (hasattr(past_key_values, "get_seq_length") and past_key_values.get_seq_length() == 0)
+                            )
+                            t_val = float(temperature.reshape(-1)[0].item()) if hasattr(temperature, "item") else float(temperature)
+                            eos_val = int(eos_token.reshape(-1)[0].item()) if hasattr(eos_token, "item") else int(eos_token)
+                            toks, pos = runner.tts_generate_chunk(
+                                inputs_embeds,
+                                reset=do_reset,
+                                max_new=int(max_new_token),
+                                min_new=int(min_new_tokens),
+                                eos_id=eos_val,
+                                temp=t_val,
+                                rep_pen=float(repetition_penalty),
+                                force_no_stop=bool(force_no_stop),
+                            )
+                            return toks, _FafTtsCacheProxy(pos)
+
+                    model.tts._tts_runner = _FafTtsRunner()
 
                 if self._vision_native:
                     def native_get_vision_embedding(data):

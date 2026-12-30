@@ -426,7 +426,7 @@ def mount_faf_live(
                 print(
                     f"[duplex] {'LISTEN' if res['is_listen'] else 'SPEAK '} "
                     f"vis={tim.get('vision_ms')}ms aud={tim.get('audio_ms')}ms faf={tim.get('faf_prefill_ms')}ms "
-                    f"t2w={tim.get('t2w_ms')}ms tot={tim.get('total_ms')}ms "
+                    f"tts={tim.get('tts_ms')}ms t2w={tim.get('t2w_ms')}ms tot={tim.get('total_ms')}ms "
                     f"pcm24={len(res['pcm24_bytes']) if res['pcm24_bytes'] else 0} text={res['text']!r}",
                     flush=True,
                 )
