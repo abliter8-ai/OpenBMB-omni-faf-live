@@ -178,20 +178,33 @@ class MiniCPMODuplexEngine:
                 )
                 duplex = MiniCPMODuplex.from_existing_model(model, processor=processor, tokenizer=tokenizer)
 
-                # Coalesce consecutive return_logits=False feed() calls (e.g. <unit>, <image>, vision,
-                # </image>, <|audio_start|>, audio) into ONE single batched faf_omni_bridge prefill pass!
+                # Coalesce consecutive return_logits=False feed() calls (<unit>, <image>, vision,
+                # </image>, <|audio_start|>, audio) into ONE single batched faf_omni_bridge pass
+                # even when canvas_enabled is True (-180ms/sec on camera calls!).
                 orig_feed = duplex.decoder.feed
                 pending_embeds: list[Any] = []
+                pending_pos: list[Any] = []
 
                 def coalesced_feed(embeds, return_logits=False, canvas_position_ids=None):
-                    if not return_logits and not duplex.decoder.canvas_enabled:
+                    if not return_logits:
                         pending_embeds.append(embeds)
+                        if canvas_position_ids is not None:
+                            pending_pos.append(canvas_position_ids)
                         return None
                     if pending_embeds:
                         pending_embeds.append(embeds)
                         merged = torch.cat(pending_embeds, dim=0)
                         pending_embeds.clear()
-                        return orig_feed(merged, return_logits=return_logits, canvas_position_ids=canvas_position_ids)
+                        merged_pos = None
+                        if pending_pos or canvas_position_ids is not None:
+                            if canvas_position_ids is not None:
+                                pending_pos.append(canvas_position_ids)
+                            try:
+                                merged_pos = torch.cat(pending_pos, dim=-1) if pending_pos else None
+                            except Exception:
+                                merged_pos = canvas_position_ids
+                            pending_pos.clear()
+                        return orig_feed(merged, return_logits=return_logits, canvas_position_ids=merged_pos)
                     return orig_feed(embeds, return_logits=return_logits, canvas_position_ids=canvas_position_ids)
 
                 duplex.decoder.feed = coalesced_feed
@@ -199,6 +212,7 @@ class MiniCPMODuplexEngine:
 
                 def coalesced_reset():
                     pending_embeds.clear()
+                    pending_pos.clear()
                     return orig_reset()
 
                 duplex.decoder.reset = coalesced_reset
@@ -230,7 +244,10 @@ class MiniCPMODuplexEngine:
             dummy_toks = [100 + (i * 17) % 4000 for i in range(25)]
             t2w.stream(dummy_toks, warm_wav, last_chunk=False)
             t2w.stream(dummy_toks, warm_wav, last_chunk=False)
-            t2w.stream(dummy_toks, warm_wav, last_chunk=True)
+            # Warm common variable tail lengths so final sentence words never stall MIOpen
+            for tail_len in (12, 18, 23, 25):
+                t2w.set_stream_cache(warm_wav)
+                t2w.stream(dummy_toks[:tail_len], warm_wav, last_chunk=True)
         except Exception as exc:
             print(f"[faf live] Token2Wav warmup skipped: {exc}", flush=True)
 

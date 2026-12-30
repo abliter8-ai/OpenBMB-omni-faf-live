@@ -442,15 +442,31 @@
     const bytes = new Uint8Array(raw.length);
     for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
     const i16 = new Int16Array(bytes.buffer);
-    const f32 = new Float32Array(i16.length);
-    for (let i = 0; i < i16.length; i++) f32[i] = i16[i] / 32768;
-    const ab = state.audioCtx.createBuffer(1, f32.length, sr);
+    const n = i16.length;
+    if (!n) return;
+    const f32 = new Float32Array(n);
+    for (let i = 0; i < n; i++) f32[i] = i16[i] / 32768;
+
+    // Smooth 6ms cosine edge de-click so chunk seams or underrun recoveries never crackle
+    const now = state.audioCtx.currentTime;
+    const contiguous = state.playbackEnd > now + 0.005;
+    const ramp = Math.min(144, Math.floor(n / 8));
+    if (!contiguous) {
+      for (let i = 0; i < ramp; i++) {
+        f32[i] *= 0.5 * (1 - Math.cos((Math.PI * i) / ramp));
+      }
+    }
+    for (let i = 0; i < ramp; i++) {
+      f32[n - 1 - i] *= 0.5 * (1 - Math.cos((Math.PI * i) / ramp));
+    }
+
+    const ab = state.audioCtx.createBuffer(1, n, sr);
     ab.copyToChannel(f32, 0);
     const src = state.audioCtx.createBufferSource();
     src.buffer = ab;
     src.connect(state.audioCtx.destination);
-    const now = state.audioCtx.currentTime;
-    const at = state.playbackEnd > now + 0.01 ? state.playbackEnd : now + 0.14;
+    // 280ms initial turn jitter cushion absorbs per-chunk variance so continuous speech never stutters
+    const at = contiguous ? state.playbackEnd : now + 0.28;
     src.start(at);
     state.playbackEnd = at + ab.duration;
     state.activeSources.push(src);
