@@ -498,16 +498,23 @@
       src.connect(state.analyser);
 
       if (state.audioCtx.audioWorklet) {
-        await state.audioCtx.audioWorklet.addModule("/static/audio-worklet.js");
+        await state.audioCtx.audioWorklet.addModule("/static/audio-worklet.js?v=4");
         const node = new AudioWorkletNode(state.audioCtx, "faf-pcm-capture");
+        let loudStreak = 0;
         node.port.onmessage = (ev) => {
           const { pcm, rms } = ev.data;
           if (!state.micMuted && !state.paused) {
             state.energy = Math.min(1, rms * 6.5);
-            if (state.duflex.interruption === "instant" && state.callState === "speaking" && rms > 0.08) {
-              stopSpeech();
-              flushAudioPlayback();
-              wsSend({ type: "barge_in" });
+            if (state.duflex.interruption === "instant" && state.callState === "speaking" && rms > 0.18) {
+              loudStreak += 1;
+              if (loudStreak >= 2) {
+                loudStreak = 0;
+                stopSpeech();
+                flushAudioPlayback();
+                wsSend({ type: "barge_in" });
+              }
+            } else {
+              loudStreak = 0;
             }
             state.audioSent += 1;
             el.telAudio.textContent = String(state.audioSent);
@@ -517,7 +524,10 @@
         src.connect(node);
         state.workletNode = node;
       }
-      startSpeechRecognition();
+      // Only run browser SpeechRecognition when backend lacks native audio duplex
+      if (!state.lastStatus?.audio_duplex_supported) {
+        startSpeechRecognition();
+      }
     } catch (_) {
       state.micMuted = true;
       syncControlButtons();

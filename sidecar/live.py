@@ -423,6 +423,13 @@ def mount_faf_live(
                 )
                 tim = res.get("timings") or {}
                 telemetry["last_ttft_ms"] = tim.get("total_ms")
+                print(
+                    f"[duplex] {'LISTEN' if res['is_listen'] else 'SPEAK '} "
+                    f"vis={tim.get('vision_ms')}ms aud={tim.get('audio_ms')}ms faf={tim.get('faf_prefill_ms')}ms "
+                    f"t2w={tim.get('t2w_ms')}ms tot={tim.get('total_ms')}ms "
+                    f"pcm24={len(res['pcm24_bytes']) if res['pcm24_bytes'] else 0} text={res['text']!r}",
+                    flush=True,
+                )
                 if res["is_listen"]:
                     await send_json({"type": "state", "state": "listening"})
                 else:
@@ -639,6 +646,9 @@ def mount_faf_live(
                             pcm_buf.extend(base64.b64decode(msg["data"]))
                         except Exception:
                             pass
+                        # Keep buffer fresh: drop stale backlog past 2s so live latency never drifts
+                        if len(pcm_buf) > 64000:
+                            del pcm_buf[:-32000]
                         # 1.0 second of 16 kHz mono int16 = 32,000 bytes
                         if len(pcm_buf) >= 32000 and (duplex_step_task is None or duplex_step_task.done()):
                             chunk = bytes(pcm_buf[:32000])
