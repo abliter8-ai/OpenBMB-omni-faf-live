@@ -127,6 +127,30 @@ class FafLlmRunner:
         r.raise_for_status()
         return r.content
 
+    def tts_hidden(self, embeds: Any, reset: bool = False) -> tuple[Any, int]:
+        import torch
+
+        t_new = int(embeds.shape[1])
+        raw = (
+            embeds.squeeze(0)
+            .to(dtype=torch.bfloat16, device="cpu")
+            .contiguous()
+            .view(torch.uint16)
+            .numpy()
+            .tobytes()
+        )
+        r = self.sess.post(
+            f"{self.url}/v1/omni/tts_hidden?reset={1 if reset else 0}",
+            data=raw,
+            headers={"Content-Type": "application/octet-stream"},
+            timeout=60,
+        )
+        r.raise_for_status()
+        pos = int(r.headers.get("X-Tts-Pos", t_new))
+        arr = np.frombuffer(r.content, dtype=np.uint16).copy()
+        hs = torch.from_numpy(arr).view(torch.bfloat16).view(1, t_new, -1).to(embeds.device)
+        return hs, pos
+
     def get_seq_length(self) -> int:
         return self.pos
 
@@ -164,13 +188,32 @@ class FafLlmRunner:
 class FafNativeToken2Wav:
     """Drop-in Token2wav adapter backed by faf_omni_bridge native HIP Flow + HiFT."""
 
+    class _FlowMeta:
+        pre_lookahead_len: int = 3
+
     def __init__(self, runner: FafLlmRunner, prebaked_dir: Path) -> None:
         self._runner = runner
         self._prebaked_dir = prebaked_dir
         self._profiles: dict[str, dict[str, Any]] = {}
         self._default_voice = "british-male"
-        self.stream_cache: Any = None
+        self.flow = self._FlowMeta()
+        self.cache: Any = None
+        self.prefix_wave_notch: Any = None
+        self.prefix_mel_floor_frames: int = 0
+        self._stream_cache: Any = None
         self.hift_cache_dict: dict[str, Any] = {}
+        self._turn_dirty: bool = False
+        self._needs_reset: bool = False
+
+    @property
+    def stream_cache(self) -> Any:
+        return self._stream_cache
+
+    @stream_cache.setter
+    def stream_cache(self, val: Any) -> None:
+        self._stream_cache = val
+        if self._turn_dirty and val is not None:
+            self._needs_reset = True
 
     def _load_profile(self, prompt_wav: str) -> dict[str, Any]:
         from safetensors.torch import load_file
@@ -192,18 +235,23 @@ class FafNativeToken2Wav:
 
     def set_stream_cache(self, prompt_wav: str) -> tuple[Any, dict[str, Any]]:
         prof = self._load_profile(str(prompt_wav))
-        self.stream_cache = self._runner.token2wav_setup(
+        self._runner.token2wav_setup(
             prof["prompt_token"], prof["prompt_feat"], prof["embedding"]
         )
+        # torch_clone_recursive() only accepts dicts/lists/tuples/tensors/None
+        self._stream_cache = {}
         self.hift_cache_dict = {}
-        return self.stream_cache, self.hift_cache_dict
+        self._turn_dirty = False
+        self._needs_reset = False
+        return self._stream_cache, self.hift_cache_dict
 
     def stream(self, tokens: Any, prompt_wav: str, last_chunk: bool = False) -> bytes:
         tok_list = [int(t) for t in tokens]
         if not tok_list:
             return b""
-        if self.stream_cache is None:
+        if self._stream_cache is None or self._needs_reset:
             self.set_stream_cache(prompt_wav)
+        self._turn_dirty = True
         return self._runner.token2wav_chunk(tok_list, last_chunk=bool(last_chunk))
 
 
@@ -277,6 +325,7 @@ class MiniCPMODuplexEngine:
                     bridge_health = {}
                 self._vision_native = bool(bridge_health.get("vision_native", False))
                 self._audio_native = bool(bridge_health.get("audio_native", False))
+                self._tts_native = bool(bridge_health.get("tts_native", False))
                 self._token2wav_native = bool(bridge_health.get("token2wav_native", False))
 
                 config = AutoConfig.from_pretrained(self.model_dir, trust_remote_code=True)
@@ -284,12 +333,15 @@ class MiniCPMODuplexEngine:
                 saved_layers = config.num_hidden_layers
                 saved_init_vision = getattr(config, "init_vision", True)
                 saved_init_audio = getattr(config, "init_audio", True)
+                saved_tts_layers = getattr(config.tts_config, "num_hidden_layers", 20) if hasattr(config, "tts_config") else 20
                 config.num_hidden_layers = 0
                 config.layer_types = []
                 if self._vision_native:
                     config.init_vision = False
                 if self._audio_native:
                     config.init_audio = False
+                if self._tts_native and hasattr(config, "tts_config"):
+                    config.tts_config.num_hidden_layers = 0
 
                 # Instantiate directly (NOT meta+to_empty) so non-persistent RoPE inv_freq
                 # buffers inside model.tts are properly initialized! (num_hidden_layers=0 keeps LLM unallocated.)
@@ -314,8 +366,36 @@ class MiniCPMODuplexEngine:
                 model.config.num_hidden_layers = saved_layers
                 model.config.init_vision = saved_init_vision
                 model.config.init_audio = saved_init_audio
+                if hasattr(model.config, "tts_config"):
+                    model.config.tts_config.num_hidden_layers = saved_tts_layers
                 model.llm._llm_runner = runner
                 model.audio_past_key_values = None
+
+                if self._tts_native and hasattr(model, "tts") and hasattr(model.tts, "model"):
+                    from transformers.modeling_outputs import BaseModelOutputWithPast
+
+                    class _FafTtsCacheProxy:
+                        def __init__(self, pos: int = 0) -> None:
+                            self.pos = pos
+                        def get_seq_length(self, layer_idx: int = 0) -> int:
+                            return self.pos
+
+                    class _FafTtsLlamaProxy(torch.nn.Module):
+                        def __init__(self, orig_cfg: Any) -> None:
+                            super().__init__()
+                            self.config = orig_cfg
+                        def forward(self, inputs_embeds=None, cache=None, past_key_values=None, **kwargs):
+                            c = cache if cache is not None else past_key_values
+                            do_reset = (c is None) or (hasattr(c, "get_seq_length") and c.get_seq_length() == 0)
+                            hs, pos = runner.tts_hidden(inputs_embeds, reset=do_reset)
+                            return BaseModelOutputWithPast(
+                                last_hidden_state=hs,
+                                past_key_values=_FafTtsCacheProxy(pos),
+                            )
+
+                    orig_tts_cfg = model.tts.model.config
+                    orig_tts_cfg.num_hidden_layers = saved_tts_layers
+                    model.tts.model = _FafTtsLlamaProxy(orig_tts_cfg)
 
                 if self._vision_native:
                     def native_get_vision_embedding(data):
@@ -392,7 +472,10 @@ class MiniCPMODuplexEngine:
                 prebaked_dir = Path(__file__).resolve().parent.parent / "voices" / "prebaked"
                 if self._token2wav_native and prebaked_dir.is_dir() and any(prebaked_dir.glob("*.safetensors")):
                     model.tts.audio_tokenizer = FafNativeToken2Wav(runner, prebaked_dir)
+                    # Prevent MiniCPMODuplex.from_existing_model() from overwriting with PyTorch Token2wav
+                    model.init_tts = lambda *a, **kw: None
                 else:
+                    self._token2wav_native = False
                     t2w_dir = str(Path(self.model_dir) / "assets" / "token2wav_causal_vocoder")
                     if not Path(t2w_dir).is_dir():
                         t2w_dir = self.model_dir
@@ -450,6 +533,12 @@ class MiniCPMODuplexEngine:
                 self._gpu_gb = round(torch.cuda.memory_allocated() / 1e9, 2)
                 self._loaded = True
                 self._load_error = None
+                print(
+                    f"[duplex] ready: vision_native={self._vision_native} audio_native={self._audio_native} "
+                    f"tts_native={self._tts_native} token2wav_native={self._token2wav_native} "
+                    f"t2w_cls={type(model.tts.audio_tokenizer).__name__} gpu={self._gpu_gb}GB",
+                    flush=True,
+                )
             except Exception as exc:
                 self._load_error = f"{type(exc).__name__}: {exc}"
                 raise
