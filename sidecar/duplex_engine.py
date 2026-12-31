@@ -35,6 +35,8 @@ class FafLlmRunner:
         self.pos = 0
         self.cache = None
         self.last_ms = 0.0
+        flag = os.environ.get("FAF_UNCENSOR", "off").strip().lower()
+        self.uncensor = flag in {"1", "on", "true", "yes"}
 
     def reset(self) -> None:
         r = self.sess.post(f"{self.url}/v1/omni/reset", timeout=30)
@@ -206,7 +208,7 @@ class FafLlmRunner:
         )
         t0 = time.perf_counter()
         r = self.sess.post(
-            f"{self.url}/v1/omni/hidden?last_only=1",
+            f"{self.url}/v1/omni/hidden?last_only=1&uncensor={1 if self.uncensor else 0}",
             data=raw,
             headers={"Content-Type": "application/octet-stream"},
             timeout=60,
