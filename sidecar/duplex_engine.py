@@ -350,11 +350,6 @@ class MiniCPMODuplexEngine:
                 from transformers import AutoConfig, AutoProcessor, AutoTokenizer
                 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
-                # Native rocBLAS SDPA on gfx1151 avoids AOTriton invalid-image errors in Whisper
-                torch.backends.cuda.enable_flash_sdp(False)
-                torch.backends.cuda.enable_mem_efficient_sdp(False)
-                torch.backends.cuda.enable_math_sdp(True)
-
                 MiniCPMO = get_class_from_dynamic_module("modeling_minicpmo.MiniCPMO", self.model_dir)
                 MiniCPMODuplex = get_class_from_dynamic_module("cap_duplex.MiniCPMODuplex", self.model_dir)
 
@@ -368,6 +363,12 @@ class MiniCPMODuplexEngine:
                 self._audio_native = bool(bridge_health.get("audio_native", False))
                 self._tts_native = bool(bridge_health.get("tts_native", False))
                 self._token2wav_native = bool(bridge_health.get("token2wav_native", False))
+
+                # Only disable Flash/MemEfficient SDPA when Python runs Whisper (avoids AOTriton errors on gfx1151)
+                if not self._audio_native:
+                    torch.backends.cuda.enable_flash_sdp(False)
+                    torch.backends.cuda.enable_mem_efficient_sdp(False)
+                    torch.backends.cuda.enable_math_sdp(True)
 
                 config = AutoConfig.from_pretrained(self.model_dir, trust_remote_code=True)
                 config.init_tts = True
