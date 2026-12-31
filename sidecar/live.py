@@ -318,7 +318,10 @@ def mount_faf_live(
         idx = ui_dir / "index.html"
         if not idx.is_file():
             return HTMLResponse("<h1>faf live UI missing</h1>", status_code=503)
-        return HTMLResponse(idx.read_text(encoding="utf-8"))
+        return HTMLResponse(
+            idx.read_text(encoding="utf-8"),
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
 
     @router.get("/api/tools")
     async def api_tools(request: Request):
@@ -425,6 +428,8 @@ def mount_faf_live(
         latest_frame_ts: float | None = None
         latest_frame_jpeg: bytes | None = None
         pcm_buf = bytearray()
+        audio_rate_t0: float | None = None
+        audio_rate_bytes = 0
         duplex_active = False
         duplex_starting = False
         duplex_step_task: asyncio.Task[Any] | None = None
@@ -478,6 +483,13 @@ def mount_faf_live(
                 f32 = i16.astype(np.float32) / 32768.0
                 in_rms = float(np.sqrt(np.mean(f32 * f32))) if f32.size else 0.0
                 in_peak = int(np.max(np.abs(i16))) if i16.size else 0
+                in_zcr = float(np.mean(np.abs(np.diff(np.sign(f32))) > 0)) if f32.size > 1 else 0.0
+                chunks_s = None
+                nonlocal audio_rate_t0, audio_rate_bytes
+                if audio_rate_t0 is not None:
+                    dt_a = time.monotonic() - audio_rate_t0
+                    if dt_a > 0.2:
+                        chunks_s = round((audio_rate_bytes / 3200.0) / dt_a, 1)
                 dbg_wav = os.environ.get("FAF_DEBUG_MIC_WAV", "").strip()
                 if dbg_wav:
                     try:
@@ -505,9 +517,11 @@ def mount_faf_live(
                 )
                 tim = res.get("timings") or {}
                 telemetry["last_ttft_ms"] = tim.get("total_ms")
+                p_spk = res.get("p_speak")
+                p_spk_s = f"{p_spk:.2f}" if isinstance(p_spk, (int, float)) else "-"
                 print(
                     f"[duplex] {'LISTEN' if res['is_listen'] else 'SPEAK '} "
-                    f"in_rms={in_rms:.4f} in_pk={in_peak} "
+                    f"p={p_spk_s} in_rms={in_rms:.4f} in_pk={in_peak} zcr={in_zcr:.3f} chks/s={chunks_s} "
                     f"vis={tim.get('vision_ms')}ms aud={tim.get('audio_ms')}ms faf={tim.get('faf_prefill_ms')}ms "
                     f"tts={tim.get('tts_ms')}ms t2w={tim.get('t2w_ms')}ms tot={tim.get('total_ms')}ms "
                     f"pcm24={len(res['pcm24_bytes']) if res['pcm24_bytes'] else 0} text={res['text']!r}",
@@ -785,6 +799,8 @@ def mount_faf_live(
                             schemas = await tool_registry.get_schemas(is_cf_guest=is_cf_guest)
                             sys_prompt = sys_prompt + build_duplex_tools_prompt(schemas)
                         pcm_buf.clear()
+                        audio_rate_t0 = time.monotonic()
+                        audio_rate_bytes = 0
                         duplex_starting = True
                         try:
                             await asyncio.to_thread(duplex_engine.start_session, vp, sys_prompt)
@@ -836,7 +852,9 @@ def mount_faf_live(
                     telemetry["audio_chunks_received"] += 1
                     if (duplex_active or duplex_starting) and duplex_engine and msg.get("data"):
                         try:
-                            pcm_buf.extend(base64.b64decode(msg["data"]))
+                            raw_pcm = base64.b64decode(msg["data"])
+                            pcm_buf.extend(raw_pcm)
+                            audio_rate_bytes += len(raw_pcm)
                         except Exception:
                             pass
                         # Keep buffer fresh: drop stale backlog past 2s so live latency never drifts

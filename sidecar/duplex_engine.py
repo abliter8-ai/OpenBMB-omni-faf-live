@@ -779,6 +779,8 @@ class MiniCPMODuplexEngine:
                 "text": text,
                 "pcm24_bytes": pcm24_bytes,
                 "end_of_turn": bool(gen.get("end_of_turn", False)),
+                "p_speak": gen.get("p_speak"),
+                "ls_decision": gen.get("ls_decision"),
                 "pos": self._runner.pos if self._runner else 0,
                 "timings": {
                     "vision_ms": round(pre.get("cost_vision_embed", 0.0) * 1000.0, 1),

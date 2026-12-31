@@ -33,6 +33,8 @@
     audioCtx: null,
     analyser: null,
     outAnalyser: null,
+    micSource: null,
+    silentSink: null,
     workletNode: null,
     frameTimer: null,
     recognition: null,
@@ -526,9 +528,21 @@
   function ensureAudioContext() {
     if (!state.audioCtx || state.audioCtx.state === "closed") {
       const AC = window.AudioContext || window.webkitAudioContext;
-      if (AC) state.audioCtx = new AC();
+      if (AC) {
+        // Explicit 48 kHz avoids WebKit bug #274507 (44.1 kHz AudioWorklet distortion on iOS Safari)
+        try {
+          state.audioCtx = new AC({ sampleRate: 48000 });
+        } catch (_) {
+          state.audioCtx = new AC();
+        }
+        state.audioCtx.onstatechange = () => {
+          if (state.inCall && !state.paused && (state.audioCtx?.state === "suspended" || state.audioCtx?.state === "interrupted")) {
+            state.audioCtx.resume().catch(() => {});
+          }
+        };
+      }
     }
-    if (state.audioCtx && state.audioCtx.state === "suspended") {
+    if (state.audioCtx && (state.audioCtx.state === "suspended" || state.audioCtx.state === "interrupted")) {
       state.audioCtx.resume().catch(() => {});
     }
     return state.audioCtx;
@@ -536,10 +550,19 @@
 
   async function startAudio() {
     if (!navigator.mediaDevices?.getUserMedia) return;
+    if (navigator.audioSession && "type" in navigator.audioSession) {
+      try { navigator.audioSession.type = "play-and-record"; } catch (_) {}
+    }
     let stream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        audio: {
+          sampleRate: { ideal: 48000 },
+          channelCount: { ideal: 1 },
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
       });
     } catch (err) {
       console.error("[faf live] getUserMedia failed:", err);
@@ -552,10 +575,12 @@
     try {
       state.micStream = stream;
       const ctx = ensureAudioContext();
-      if (ctx.state === "suspended") {
+      if (ctx.state === "suspended" || ctx.state === "interrupted") {
         await ctx.resume();
       }
+      // Retain strong references so WebKit does not GC capture nodes mid-session
       const src = ctx.createMediaStreamSource(stream);
+      state.micSource = src;
       state.analyser = ctx.createAnalyser();
       state.analyser.fftSize = 256;
       src.connect(state.analyser);
@@ -567,9 +592,9 @@
       if (track) track.enabled = true;
       const handlePcmChunk = (pcmBuf, rms) => {
         if (!state.micMuted && !state.paused) {
-          if (rms < 0.0005) {
+          if (rms < 0.00005) {
             zeroStreak += 1;
-            if (zeroStreak === 25 && !warnedDeadMic) {
+            if (zeroStreak === 50 && !warnedDeadMic) {
               warnedDeadMic = true;
               showFloatingCaption("No mic audio detected — check microphone input/permission");
               wsSend({
@@ -611,13 +636,28 @@
       const silentSink = ctx.createGain();
       silentSink.gain.value = 0;
       silentSink.connect(ctx.destination);
+      state.silentSink = silentSink;
 
       let workletOk = false;
       if (ctx.audioWorklet) {
         try {
-          await ctx.audioWorklet.addModule("/static/audio-worklet.js?v=5");
-          const node = new AudioWorkletNode(ctx, "faf-pcm-capture");
-          node.port.onmessage = (ev) => handlePcmChunk(ev.data.pcm, ev.data.rms);
+          await ctx.audioWorklet.addModule("/static/audio-worklet.js?v=6");
+          const node = new AudioWorkletNode(ctx, "faf-pcm-capture", {
+            processorOptions: { ctxSampleRate: ctx.sampleRate },
+          });
+          node.port.onmessage = (ev) => {
+            if (ev.data?.type === "meta") {
+              wsSend({
+                type: "audio.diag",
+                event: "worklet_meta",
+                ctx_sr: ctx.sampleRate,
+                worklet_sr: ev.data.worklet_sr,
+                block_len: ev.data.block_len,
+              });
+              return;
+            }
+            handlePcmChunk(ev.data.pcm, ev.data.rms);
+          };
           src.connect(node);
           node.connect(silentSink);
           state.workletNode = node;
@@ -629,22 +669,26 @@
 
       if (!workletOk && ctx.createScriptProcessor) {
         const proc = ctx.createScriptProcessor(4096, 1, 1);
-        const ratio = ctx.sampleRate / 16000;
         let phase = 0;
         let outBuf = new Int16Array(1600);
         let outPos = 0;
         let rmsSum = 0;
         let rmsCount = 0;
         proc.onaudioprocess = (ev) => {
+          const inSr = ev.inputBuffer.sampleRate || ctx.sampleRate || 48000;
+          const ratio = inSr / 16000;
           const ch = ev.inputBuffer.getChannelData(0);
-          for (let i = 0; i < ch.length; i++) rmsSum += ch[i] * ch[i];
+          for (let i = 0; i < ch.length; i++) {
+            const v = Number.isFinite(ch[i]) ? ch[i] : 0;
+            rmsSum += v * v;
+          }
           rmsCount += ch.length;
           let pos = phase;
           while (pos < ch.length) {
             const s0 = Math.floor(pos);
             const s1 = Math.min(ch.length, Math.max(s0 + 1, Math.floor(pos + ratio)));
             let acc = 0;
-            for (let j = s0; j < s1; j++) acc += ch[j];
+            for (let j = s0; j < s1; j++) acc += Number.isFinite(ch[j]) ? ch[j] : 0;
             const s = Math.max(-1, Math.min(1, acc / (s1 - s0)));
             outBuf[outPos++] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
             pos += ratio;
@@ -671,6 +715,7 @@
         ctx_state: ctx.state,
         sr: ctx.sampleRate,
         worklet: workletOk,
+        audio_session: navigator.audioSession?.type || null,
         track_muted: track ? track.muted : null,
         track_ready: track ? track.readyState : null,
         track_label: track ? (track.label || "").slice(0, 60) : "",
@@ -704,8 +749,16 @@
       try { state.workletNode.disconnect(); } catch (_) {}
       state.workletNode = null;
     }
+    if (state.micSource) {
+      try { state.micSource.disconnect(); } catch (_) {}
+      state.micSource = null;
+    }
+    if (state.silentSink) {
+      try { state.silentSink.disconnect(); } catch (_) {}
+      state.silentSink = null;
+    }
     if (state.audioCtx) {
-      try { state.audioCtx.close(); } catch (_) {}
+      try { state.audioCtx.onstatechange = null; state.audioCtx.close(); } catch (_) {}
       state.audioCtx = null;
     }
     if (state.micStream) {
