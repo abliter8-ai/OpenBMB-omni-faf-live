@@ -152,7 +152,7 @@ class FlashHeadAvatarEngine:
         enc.encoder.forward = _capture_hidden_states
         ml = int(self._infer_params["motion_frames_latent_num"])
         self._infer_params["motion_frames_num"] = (ml - 1) * self._pipeline.config.vae_stride[0] + 1
-        default_steps = "3" if is_rocm else "4"
+        default_steps = "4"
         self._infer_params["sample_steps"] = int(os.environ.get("FAF_AVATAR_STEPS", default_steps))
         self._infer_params["color_correction_strength"] = float(
             os.environ.get("FAF_AVATAR_COLOR_CORR", "0.0" if is_rocm else "1.0")
