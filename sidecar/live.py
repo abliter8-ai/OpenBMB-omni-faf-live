@@ -734,7 +734,7 @@ def mount_faf_live(
         await emit_status()
         await send_json({"type": "state", "state": "idle"})
         try:
-            while True:
+            while not ws_closed:
                 if is_cf_guest:
                     try:
                         msg = await asyncio.wait_for(ws.receive_json(), timeout=300.0)
@@ -859,7 +859,7 @@ def mount_faf_live(
                         active_task.cancel()
                     history.clear()
                     await send_json({"type": "state", "state": "idle"})
-        except WebSocketDisconnect:
+        except (WebSocketDisconnect, RuntimeError):
             ws_closed = True
             if duplex_active and duplex_engine:
                 await asyncio.to_thread(duplex_engine.stop_session)
