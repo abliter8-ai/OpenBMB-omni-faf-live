@@ -25,7 +25,7 @@ if [[ "${FAF_AVATAR_ENGINE}" != "off" && -d "${AVATAR_DIR}/SoulX-FlashHead" ]]; 
   EXTRA_PY=":/avatar-pydeps"
   AVATAR_ARGS=(
     -e FAF_AVATAR_ENGINE="${FAF_AVATAR_ENGINE}"
-    -e FAF_AVATAR_STEPS="${FAF_AVATAR_STEPS:-2}"
+    -e FAF_AVATAR_STEPS="${FAF_AVATAR_STEPS:-3}"
     -e FAF_AVATAR_COLOR_CORR="${FAF_AVATAR_COLOR_CORR:-0.0}"
     -v "${AVATAR_DIR}/SoulX-FlashHead:/opt/SoulX-FlashHead:ro,z"
     -v "${AVATAR_DIR}/pydeps:/avatar-pydeps:ro,z"
