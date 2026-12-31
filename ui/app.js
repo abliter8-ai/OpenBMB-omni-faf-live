@@ -587,6 +587,7 @@
 
       let loudStreak = 0;
       let zeroStreak = 0;
+      let everHeardAudio = false;
       let warnedDeadMic = false;
       const track = stream.getAudioTracks()[0] || null;
       if (track) track.enabled = true;
@@ -594,7 +595,7 @@
         if (!state.micMuted && !state.paused) {
           if (rms < 0.00005) {
             zeroStreak += 1;
-            if (zeroStreak === 50 && !warnedDeadMic) {
+            if (!everHeardAudio && zeroStreak === 50 && !warnedDeadMic) {
               warnedDeadMic = true;
               showFloatingCaption("No mic audio detected — check microphone input/permission");
               wsSend({
@@ -608,6 +609,7 @@
               });
             }
           } else {
+            everHeardAudio = true;
             zeroStreak = 0;
             if (warnedDeadMic) {
               warnedDeadMic = false;
