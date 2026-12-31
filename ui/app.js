@@ -665,7 +665,7 @@
         state.workletNode = proc;
       }
 
-      wsSend({
+      const diagMsg = {
         type: "audio.diag",
         event: "init",
         ctx_state: ctx.state,
@@ -674,8 +674,14 @@
         track_muted: track ? track.muted : null,
         track_ready: track ? track.readyState : null,
         track_label: track ? (track.label || "").slice(0, 60) : "",
+        track_settings: track && track.getSettings ? track.getSettings() : null,
         ua: (navigator.userAgent || "").slice(0, 90),
-      });
+      };
+      if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+        wsSend(diagMsg);
+      } else {
+        setTimeout(() => wsSend(diagMsg), 800);
+      }
 
       // Only run browser SpeechRecognition when backend lacks native audio duplex
       if (!state.lastStatus?.audio_duplex_supported) {

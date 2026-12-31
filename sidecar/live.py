@@ -478,6 +478,24 @@ def mount_faf_live(
                 f32 = i16.astype(np.float32) / 32768.0
                 in_rms = float(np.sqrt(np.mean(f32 * f32))) if f32.size else 0.0
                 in_peak = int(np.max(np.abs(i16))) if i16.size else 0
+                dbg_wav = os.environ.get("FAF_DEBUG_MIC_WAV", "").strip()
+                if dbg_wav:
+                    try:
+                        import wave
+                        p = Path(dbg_wav)
+                        if not p.exists():
+                            with wave.open(str(p), "wb") as wf:
+                                wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(16000)
+                                wf.writeframes(pcm_chunk_bytes)
+                        else:
+                            with wave.open(str(p), "rb") as rf:
+                                prev_f = rf.readframes(rf.getnframes())
+                            if len(prev_f) < 16000 * 2 * 60:
+                                with wave.open(str(p), "wb") as wf:
+                                    wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(16000)
+                                    wf.writeframes(prev_f + pcm_chunk_bytes)
+                    except Exception:
+                        pass
                 res = await asyncio.to_thread(
                     duplex_engine.step_1s,
                     f32,
@@ -757,6 +775,10 @@ def mount_faf_live(
                     if isinstance(msg.get("duflex"), dict):
                         duflex.update(msg["duflex"])
                     if duplex_engine and duplex_engine.ready:
+                        dbg_wav = os.environ.get("FAF_DEBUG_MIC_WAV", "").strip()
+                        if dbg_wav:
+                            try: Path(dbg_wav).unlink(missing_ok=True)
+                            except Exception: pass
                         vp = _resolve_voice_file(active_voice)
                         sys_prompt = str(duflex.get("system_prompt") or DEFAULT_SYSTEM_PROMPTS["assistant"])
                         if duflex.get("tools_enabled", True):
