@@ -1076,7 +1076,7 @@
 
   async function initAvatarModule() {
     try {
-      const mod = await import("/static/avatar.js?v=6");
+      const mod = await import("/static/avatar.js?v=7");
       avatarCtrl = new mod.AvatarController({
         stageEl: el.avatarStage,
         robotCanvas: el.robotCanvas,

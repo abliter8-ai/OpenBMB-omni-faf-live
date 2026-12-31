@@ -225,6 +225,7 @@ export class AvatarController {
     this.activeLoopSlot = 0;
     this.activeLoopKey = null;
     this.loopReqSeq = 0;
+    this.inTransition = false;
     this.preloadedAvatars = new Set();
 
     window.__bobAvatar = {
@@ -261,10 +262,14 @@ export class AvatarController {
       this.badgeEl.textContent = this.robotFallbackLoops ? "Loops · Zero GPU" : "WebGL · Local";
       this.badgeEl.hidden = false;
     } else if (meta.kind === "photo") {
-      const name = engineName || this.serverEngineName || "FlashHead";
-      this.badgeEl.textContent = this.serverAvatarLive
-        ? `Live · ${name}`
-        : "Loops · Zero GPU";
+      if (this.inTransition) {
+        this.badgeEl.textContent = "Transforming…";
+      } else {
+        const name = engineName || this.serverEngineName || "FlashHead";
+        this.badgeEl.textContent = this.serverAvatarLive
+          ? `Live · ${name}`
+          : "Loops · Zero GPU";
+      }
       this.badgeEl.hidden = false;
     } else {
       this.badgeEl.hidden = true;
@@ -272,9 +277,11 @@ export class AvatarController {
   }
 
   async setAvatar(id) {
+    const prev = this.avatarId;
     const next = AVATAR_META[id] ? id : "off";
     this.avatarId = next;
     this.frameQueue.length = 0;
+    this.inTransition = false;
 
     if (next === "off") {
       this._stopLoops();
@@ -309,8 +316,52 @@ export class AvatarController {
       this.photoImg.src = meta.poster;
       this.photoCanvas.style.opacity = "0";
       this._preloadAvatarLoops(next);
-      this._syncLoopState(this.getCallState());
+      if (prev === "bob-robot" && (next === "bob-f" || next === "bob-m") && this.photoLoops.length >= 2) {
+        this._playTransition(`/static/avatars/transitions/bob-robot-to-${next}.mp4`, next);
+      } else {
+        this._syncLoopState(this.getCallState());
+      }
     }
+  }
+
+  _playTransition(url, targetAvatarId) {
+    this.inTransition = true;
+    this.activeLoopKey = `${targetAvatarId}:__transition__`;
+    this._syncBadge();
+    const seq = ++this.loopReqSeq;
+    const nextSlot = 1 - this.activeLoopSlot;
+    const nextVid = this.photoLoops[nextSlot];
+    const prevVid = this.photoLoops[this.activeLoopSlot];
+
+    const finish = () => {
+      if (seq !== this.loopReqSeq) return;
+      nextVid.loop = true;
+      nextVid.onended = null;
+      this.inTransition = false;
+      this.activeLoopKey = null;
+      this._syncBadge();
+      this._syncLoopState(this.getCallState());
+    };
+
+    nextVid.oncanplay = null;
+    nextVid.onended = finish;
+    nextVid.onerror = finish;
+    nextVid.loop = false;
+    nextVid.dataset.loopUrl = url;
+    nextVid.src = url;
+    nextVid.currentTime = 0;
+    nextVid.oncanplay = () => {
+      nextVid.oncanplay = null;
+      if (seq !== this.loopReqSeq) return;
+      nextVid.play().catch(finish);
+      nextVid.classList.add("is-active");
+      prevVid.classList.remove("is-active");
+      this.activeLoopSlot = nextSlot;
+      setTimeout(() => {
+        if (seq === this.loopReqSeq && prevVid !== nextVid) prevVid.pause();
+      }, 320);
+    };
+    nextVid.load();
   }
 
   _loopStateFor(callState) {
@@ -321,9 +372,13 @@ export class AvatarController {
 
   _stopLoops() {
     this.loopReqSeq++;
+    this.inTransition = false;
     this.activeLoopKey = null;
     for (const v of this.photoLoops) {
       if (!v) continue;
+      v.oncanplay = null;
+      v.onended = null;
+      v.loop = true;
       v.classList.remove("is-active");
       v.pause();
     }
@@ -339,6 +394,7 @@ export class AvatarController {
   }
 
   _syncLoopState(callState) {
+    if (this.inTransition) return;
     const useLoops = this.getMeta(this.avatarId).kind === "photo" || this.robotFallbackLoops;
     if (this.photoLoops.length < 2 || !useLoops) return;
     const loopState = this._loopStateFor(callState);
@@ -364,6 +420,8 @@ export class AvatarController {
     };
 
     nextVid.oncanplay = null;
+    nextVid.onended = null;
+    nextVid.loop = true;
     nextVid.onerror = () => {
       if (seq === this.loopReqSeq) nextVid.classList.remove("is-active");
     };
