@@ -469,6 +469,104 @@ def extract_duplex_tool_calls(text: str) -> tuple[str, list[tuple[str, dict[str,
     return clean, calls
 
 
+class StreamingToolTagFilter:
+    """Incrementally strips [[TOOL:...]] and <tool_call>...</tool_call> across chunk boundaries.
+
+    Returns (visible_text, completed_calls, suppressing_audio) per chunk so partial
+    tool-call JSON is neither leaked into captions nor spoken aloud.
+    """
+
+    _OPEN_MARKERS = ("[[TOOL:", "<tool_call>")
+    _CLOSE_FOR = {"[[TOOL:": "]]", "<tool_call>": "</tool_call>"}
+    _MAX_TAG_CHARS = 2000
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._active_open: str | None = None
+
+    def reset(self) -> None:
+        self._buf = ""
+        self._active_open = None
+
+    @property
+    def in_tag(self) -> bool:
+        return self._active_open is not None
+
+    def feed(self, chunk: str) -> tuple[str, list[tuple[str, dict[str, Any]]], bool]:
+        if chunk:
+            self._buf += chunk
+        visible_parts: list[str] = []
+        calls: list[tuple[str, dict[str, Any]]] = []
+        suppressing = self._active_open is not None
+
+        while self._buf:
+            if self._active_open is not None:
+                close_tok = self._CLOSE_FOR[self._active_open]
+                end_idx = self._buf.find(close_tok)
+                if end_idx == -1:
+                    if len(self._buf) > self._MAX_TAG_CHARS:
+                        visible_parts.append(self._buf)
+                        self._buf = ""
+                        self._active_open = None
+                    else:
+                        suppressing = True
+                    break
+                full_tag = self._buf[: end_idx + len(close_tok)]
+                self._buf = self._buf[end_idx + len(close_tok) :]
+                self._active_open = None
+                suppressing = True
+                _, parsed = extract_duplex_tool_calls(full_tag)
+                calls.extend(parsed)
+                continue
+
+            # Find earliest complete opening marker
+            best_idx = -1
+            best_marker: str | None = None
+            for m in self._OPEN_MARKERS:
+                idx = self._buf.find(m)
+                if idx != -1 and (best_idx == -1 or idx < best_idx):
+                    best_idx = idx
+                    best_marker = m
+
+            if best_idx != -1 and best_marker is not None:
+                if best_idx > 0:
+                    visible_parts.append(self._buf[:best_idx])
+                self._buf = self._buf[best_idx:]
+                self._active_open = best_marker
+                suppressing = True
+                continue
+
+            # Hold back only a trailing prefix that could still complete an opening marker
+            hold = 0
+            for m in self._OPEN_MARKERS:
+                max_k = min(len(m) - 1, len(self._buf))
+                for k in range(max_k, 0, -1):
+                    if self._buf.endswith(m[:k]) and k > hold:
+                        hold = k
+                        break
+            if hold > 0:
+                if len(self._buf) > hold:
+                    visible_parts.append(self._buf[:-hold])
+                self._buf = self._buf[-hold:]
+                suppressing = suppressing or True
+            else:
+                visible_parts.append(self._buf)
+                self._buf = ""
+            break
+
+        visible = re.sub(r"\s{2,}", " ", "".join(visible_parts)).strip()
+        return visible, calls, suppressing
+
+    def flush(self) -> str:
+        """Flush any non-tag trailing partial prefix (e.g. a lone '[') at end of turn."""
+        if self._active_open is not None:
+            self.reset()
+            return ""
+        rem = self._buf
+        self.reset()
+        return rem.strip()
+
+
 def build_duplex_tools_prompt(schemas: list[dict[str, Any]]) -> str:
     if not schemas:
         return ""

@@ -209,8 +209,8 @@ def mount_faf_live(
 
     from sidecar.tools import (
         LiveToolRegistry,
+        StreamingToolTagFilter,
         build_duplex_tools_prompt,
-        extract_duplex_tool_calls,
     )
 
     tool_registry = LiveToolRegistry(data_dir=voices_dir.parent.parent / "data", probe_fn=_probe_backend)
@@ -429,12 +429,21 @@ def mount_faf_live(
         duplex_starting = False
         duplex_step_task: asyncio.Task[Any] | None = None
         pending_text_override: str | None = None
-        turn_text_buf = ""
+        tag_filter = StreamingToolTagFilter()
         turn_tools_fired: set[str] = set()
+        ws_closed = False
 
         async def send_json(obj: dict[str, Any]) -> None:
-            async with send_lock:
-                await ws.send_json(obj)
+            nonlocal ws_closed
+            if ws_closed:
+                return
+            try:
+                async with send_lock:
+                    if ws_closed:
+                        return
+                    await ws.send_json(obj)
+            except (WebSocketDisconnect, RuntimeError):
+                ws_closed = True
 
         async def emit_status() -> dict[str, Any]:
             st = await _probe_backend(faf_url)
@@ -460,9 +469,11 @@ def mount_faf_live(
 
         async def run_duplex_step(pcm_chunk_bytes: bytes, jpeg_bytes: bytes | None, text_override: str | None) -> None:
             import numpy as np
-            nonlocal turn_text_buf, pending_text_override
+            nonlocal pending_text_override
 
             try:
+                if text_override:
+                    await send_json({"type": "state", "state": "thinking"})
                 i16 = np.frombuffer(pcm_chunk_bytes, dtype=np.int16)
                 f32 = i16.astype(np.float32) / 32768.0
                 res = await asyncio.to_thread(
@@ -482,18 +493,20 @@ def mount_faf_live(
                     flush=True,
                 )
                 if res["is_listen"]:
-                    turn_text_buf = ""
+                    tag_filter.reset()
                     turn_tools_fired.clear()
                     await send_json({"type": "state", "state": "listening"})
                 else:
-                    await send_json({"type": "state", "state": "speaking"})
                     raw_chunk = res["text"] or ""
-                    if raw_chunk:
-                        turn_text_buf = (turn_text_buf + " " + raw_chunk).strip()
-                        display_chunk, _ = extract_duplex_tool_calls(raw_chunk)
-                        if display_chunk:
-                            await send_json({"type": "transcript.delta", "role": "assistant", "text": display_chunk + " ", "reasoning": False})
-                    if res["pcm24_bytes"]:
+                    display_chunk, calls, suppressing_tag = tag_filter.feed(raw_chunk) if raw_chunk else ("", [], tag_filter.in_tag)
+                    if suppressing_tag and not display_chunk:
+                        await send_json({"type": "state", "state": "tool_call"})
+                    else:
+                        await send_json({"type": "state", "state": "speaking"})
+                    if display_chunk:
+                        await send_json({"type": "transcript.delta", "role": "assistant", "text": display_chunk + " ", "reasoning": False})
+                    # Suppress audio + avatar frames while a tool tag is being emitted so JSON is never spoken aloud
+                    if res["pcm24_bytes"] and not suppressing_tag and not calls:
                         await send_json({
                             "type": "audio.pcm24",
                             "sr": 24000,
@@ -503,23 +516,26 @@ def mount_faf_live(
                             avatar_engine
                             and avatar_engine.ready
                             and active_avatar in ("bob-f", "bob-m")
+                            and not ws_closed
                         ):
                             async def _stream_avatar(pcm_b: bytes, av_id: str) -> None:
                                 try:
                                     frames = await asyncio.to_thread(avatar_engine.render_chunk_24k, av_id, pcm_b)
                                     for fb in frames:
+                                        if ws_closed:
+                                            break
                                         await send_json({
                                             "type": "avatar.frame",
                                             "avatar_id": av_id,
                                             "data": base64.b64encode(fb).decode("ascii"),
                                         })
                                 except Exception as ae:
-                                    print(f"[avatar] frame gen error: {ae}", flush=True)
+                                    if not ws_closed:
+                                        print(f"[avatar] frame gen error: {ae}", flush=True)
                             asyncio.create_task(_stream_avatar(res["pcm24_bytes"], active_avatar))
 
-                    # Live duplex tool-call interceptor: execute any [[TOOL:name {...}]] / <tool_call> tags
-                    if duflex.get("tools_enabled", True) and turn_text_buf:
-                        _, calls = extract_duplex_tool_calls(turn_text_buf)
+                    # Live duplex tool-call interceptor: execute completed [[TOOL:name {...}]] / <tool_call> tags
+                    if duflex.get("tools_enabled", True) and calls:
                         for idx, (tname, targs) in enumerate(calls):
                             sig = f"{tname}:{json.dumps(targs, sort_keys=True)}"
                             if sig in turn_tools_fired:
@@ -553,7 +569,9 @@ def mount_faf_live(
                             )
 
                     if res.get("end_of_turn"):
-                        turn_text_buf = ""
+                        rem = tag_filter.flush()
+                        if rem:
+                            await send_json({"type": "transcript.delta", "role": "assistant", "text": rem, "reasoning": False})
                         turn_tools_fired.clear()
                         await send_json({"type": "transcript.done", "role": "assistant", "text": "", "ttft_ms": tim.get("total_ms"), "tok_s": None})
                         await send_json({"type": "state", "state": "listening"})
@@ -824,6 +842,7 @@ def mount_faf_live(
                     await send_json({"type": "transcript.done", "role": "user", "text": text})
                     active_task = asyncio.create_task(run_chat_turn(text, has_frame))
                 elif mtype == "barge_in":
+                    tag_filter.reset()
                     if duplex_active and duplex_engine:
                         duplex_engine.barge_in()
                     if active_task and not active_task.done():
@@ -831,6 +850,7 @@ def mount_faf_live(
                     else:
                         await send_json({"type": "state", "state": "listening", "reason": "barge_in"})
                 elif mtype == "session.stop":
+                    tag_filter.reset()
                     if duplex_active and duplex_engine:
                         duplex_active = False
                         pcm_buf.clear()
@@ -840,10 +860,13 @@ def mount_faf_live(
                     history.clear()
                     await send_json({"type": "state", "state": "idle"})
         except WebSocketDisconnect:
+            ws_closed = True
             if duplex_active and duplex_engine:
                 await asyncio.to_thread(duplex_engine.stop_session)
             if active_task and not active_task.done():
                 active_task.cancel()
             return
+        finally:
+            ws_closed = True
 
     app.include_router(router)

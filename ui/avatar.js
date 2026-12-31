@@ -226,6 +226,8 @@ export class AvatarController {
     this.activeLoopKey = null;
     this.loopReqSeq = 0;
     this.inTransition = false;
+    this.waitingForFrames = false;
+    this.stutterFallbackMs = 650;
     this.preloadedAvatars = new Set();
 
     window.__bobAvatar = {
@@ -237,7 +239,15 @@ export class AvatarController {
       setModelRot: (rx, ry, rz) => {
         if (this.modelGroup) this.modelGroup.rotation.set(rx, ry, rz);
       },
-      getStats: () => ({ avatarId: this.avatarId, robotLoaded: this.robotLoaded }),
+      getStats: () => ({
+        avatarId: this.avatarId,
+        robotLoaded: this.robotLoaded,
+        activeLoopKey: this.activeLoopKey,
+        canvasOpacity: this.photoCanvas ? this.photoCanvas.style.opacity : "",
+        waitingForFrames: this.waitingForFrames,
+        queueLen: this.frameQueue.length,
+        inTransition: this.inTransition,
+      }),
     };
   }
 
@@ -625,7 +635,6 @@ export class AvatarController {
       this.rootGroup.rotation.z = Math.sin(t * 0.55) * 0.016 + Math.cos(t * 3.1) * speakBoost * 0.022;
       this.renderer.render(this.scene, this.camera);
     } else if (meta.kind === "photo" || (meta.kind === "webgl" && this.robotFallbackLoops)) {
-      this._syncLoopState(callState);
       // Subtle breathing halo on portrait frame
       const halo = Math.min(1, 0.22 + bands.energy * 0.75);
       this.photoWrap.style.setProperty("--avatar-glow", halo.toFixed(3));
@@ -638,10 +647,19 @@ export class AvatarController {
         }
         this.photoCtx.drawImage(next.img, 0, 0);
         this.photoCanvas.style.opacity = "1";
+        this.waitingForFrames = false;
         this.lastFrameDraw = now;
+      } else if (this.frameQueue.length === 0 && callState === "speaking" && now - this.lastFrameDraw > this.stutterFallbackMs) {
+        // Stutter guard: if live speaking frames stall, fade smoothly to the thinking waiting loop instead of freezing
+        if (this.photoCanvas.style.opacity !== "0") {
+          this.photoCanvas.style.opacity = "0";
+        }
+        this.waitingForFrames = true;
       } else if (this.frameQueue.length === 0 && callState !== "speaking" && now - this.lastFrameDraw > 1200) {
         this.photoCanvas.style.opacity = "0";
+        this.waitingForFrames = false;
       }
+      this._syncLoopState(this.waitingForFrames && callState === "speaking" ? "thinking" : callState);
     }
   }
 }
