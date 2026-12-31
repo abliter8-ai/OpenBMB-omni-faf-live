@@ -561,8 +561,34 @@
       src.connect(state.analyser);
 
       let loudStreak = 0;
+      let zeroStreak = 0;
+      let warnedDeadMic = false;
+      const track = stream.getAudioTracks()[0] || null;
+      if (track) track.enabled = true;
       const handlePcmChunk = (pcmBuf, rms) => {
         if (!state.micMuted && !state.paused) {
+          if (rms < 0.0005) {
+            zeroStreak += 1;
+            if (zeroStreak === 25 && !warnedDeadMic) {
+              warnedDeadMic = true;
+              showFloatingCaption("No mic audio detected — check microphone input/permission");
+              wsSend({
+                type: "audio.diag",
+                event: "dead_mic",
+                ctx_state: ctx.state,
+                sr: ctx.sampleRate,
+                track_muted: track ? track.muted : null,
+                track_ready: track ? track.readyState : null,
+                track_label: track ? (track.label || "").slice(0, 60) : "",
+              });
+            }
+          } else {
+            zeroStreak = 0;
+            if (warnedDeadMic) {
+              warnedDeadMic = false;
+              showFloatingCaption("");
+            }
+          }
           state.energy = Math.min(1, rms * 6.5);
           if (state.duflex.interruption === "instant" && state.callState === "speaking" && rms > 0.18) {
             loudStreak += 1;
@@ -638,6 +664,18 @@
         proc.connect(silentSink);
         state.workletNode = proc;
       }
+
+      wsSend({
+        type: "audio.diag",
+        event: "init",
+        ctx_state: ctx.state,
+        sr: ctx.sampleRate,
+        worklet: workletOk,
+        track_muted: track ? track.muted : null,
+        track_ready: track ? track.readyState : null,
+        track_label: track ? (track.label || "").slice(0, 60) : "",
+        ua: (navigator.userAgent || "").slice(0, 90),
+      });
 
       // Only run browser SpeechRecognition when backend lacks native audio duplex
       if (!state.lastStatus?.audio_duplex_supported) {

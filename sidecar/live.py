@@ -476,6 +476,8 @@ def mount_faf_live(
                     await send_json({"type": "state", "state": "thinking"})
                 i16 = np.frombuffer(pcm_chunk_bytes, dtype=np.int16)
                 f32 = i16.astype(np.float32) / 32768.0
+                in_rms = float(np.sqrt(np.mean(f32 * f32))) if f32.size else 0.0
+                in_peak = int(np.max(np.abs(i16))) if i16.size else 0
                 res = await asyncio.to_thread(
                     duplex_engine.step_1s,
                     f32,
@@ -487,6 +489,7 @@ def mount_faf_live(
                 telemetry["last_ttft_ms"] = tim.get("total_ms")
                 print(
                     f"[duplex] {'LISTEN' if res['is_listen'] else 'SPEAK '} "
+                    f"in_rms={in_rms:.4f} in_pk={in_peak} "
                     f"vis={tim.get('vision_ms')}ms aud={tim.get('audio_ms')}ms faf={tim.get('faf_prefill_ms')}ms "
                     f"tts={tim.get('tts_ms')}ms t2w={tim.get('t2w_ms')}ms tot={tim.get('total_ms')}ms "
                     f"pcm24={len(res['pcm24_bytes']) if res['pcm24_bytes'] else 0} text={res['text']!r}",
@@ -746,6 +749,8 @@ def mount_faf_live(
                 mtype = msg.get("type")
                 if mtype == "ping":
                     await send_json({"type": "pong", "telemetry": telemetry})
+                elif mtype == "audio.diag":
+                    print(f"[audio.diag] {json.dumps(msg)[:360]}", flush=True)
                 elif mtype == "session.start":
                     if msg.get("voice_id") and _resolve_voice_file(str(msg["voice_id"])):
                         active_voice = str(msg["voice_id"])
