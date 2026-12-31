@@ -1,0 +1,7 @@
+{
+  "task_id": "01a2cda4-66a0-726d-b087-d89614bdedb7",
+  "endpoint": "https://api.meshy.ai/openapi/v1/image-to-3d",
+  "status": "SUCCEEDED",
+  "glb_bytes": 79439108,
+  "texture_count": 1
+}

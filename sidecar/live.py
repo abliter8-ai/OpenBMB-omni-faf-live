@@ -226,6 +226,23 @@ def mount_faf_live(
             print(f"[faf live] DuplexEngine init skipped/failed: {exc}", flush=True)
             duplex_engine = None
 
+    avatar_engine: Any = None
+    avatar_mode = os.environ.get("FAF_AVATAR_ENGINE", "off").strip().lower()
+    if avatar_mode == "flashhead":
+        try:
+            from sidecar.avatar_engine import FlashHeadAvatarEngine
+
+            avatar_engine = FlashHeadAvatarEngine(
+                repo_dir=os.environ.get("FAF_FLASHHEAD_REPO", "/opt/SoulX-FlashHead"),
+                ckpt_dir=os.environ.get("FAF_FLASHHEAD_CKPT", "/models/soulx-flashhead-lite"),
+                wav2vec_dir=os.environ.get("FAF_WAV2VEC_DIR", "/models/wav2vec2-base-960h"),
+                avatars_dir=ui_dir / "avatars",
+            )
+            avatar_engine.load()
+        except Exception as exc:
+            print(f"[faf live] AvatarEngine init skipped/failed: {exc}", flush=True)
+            avatar_engine = None
+
     def _list_all_voices() -> list[dict[str, Any]]:
         manifest_map: dict[str, dict[str, Any]] = {}
         manifest_path = voices_dir / "manifest.json"
@@ -336,6 +353,8 @@ def mount_faf_live(
             "token2wav_backend": "cosyvoice2-10step" if duplex_live else vocoder_backend_name,
             "token2wav_live": duplex_live or (vocoder_backend_name != "mock"),
             "duplex_gpu_gb": duplex_engine.gpu_gb if duplex_live else 0.0,
+            "avatar_live": bool(avatar_engine and avatar_engine.ready),
+            "avatar_engine": avatar_engine.name if avatar_engine else None,
             "voices_total": len(voices),
             "voices_prebaked": prebaked,
         })
@@ -394,6 +413,7 @@ def mount_faf_live(
         send_lock = asyncio.Lock()
         active_task: asyncio.Task[Any] | None = None
         active_voice = "british-male"
+        active_avatar = "off"
         duflex: dict[str, Any] = {
             "role": "assistant",
             "interruption": "instant",
@@ -429,6 +449,9 @@ def mount_faf_live(
             st.update({
                 "type": "status",
                 "voice_id": active_voice,
+                "avatar_id": active_avatar,
+                "avatar_live": bool(avatar_engine and avatar_engine.ready),
+                "avatar_engine": avatar_engine.name if avatar_engine else None,
                 "token2wav_live": duplex_live or (vocoder_backend_name != "mock"),
                 "telemetry": telemetry,
             })
@@ -476,6 +499,23 @@ def mount_faf_live(
                             "sr": 24000,
                             "data": base64.b64encode(res["pcm24_bytes"]).decode("ascii"),
                         })
+                        if (
+                            avatar_engine
+                            and avatar_engine.ready
+                            and active_avatar in ("bob-f", "bob-m")
+                        ):
+                            async def _stream_avatar(pcm_b: bytes, av_id: str) -> None:
+                                try:
+                                    frames = await asyncio.to_thread(avatar_engine.render_chunk_24k, av_id, pcm_b)
+                                    for fb in frames:
+                                        await send_json({
+                                            "type": "avatar.frame",
+                                            "avatar_id": av_id,
+                                            "data": base64.b64encode(fb).decode("ascii"),
+                                        })
+                                except Exception as ae:
+                                    print(f"[avatar] frame gen error: {ae}", flush=True)
+                            asyncio.create_task(_stream_avatar(res["pcm24_bytes"], active_avatar))
 
                     # Live duplex tool-call interceptor: execute any [[TOOL:name {...}]] / <tool_call> tags
                     if duflex.get("tools_enabled", True) and turn_text_buf:
@@ -723,6 +763,13 @@ def mount_faf_live(
                         if duplex_engine and duplex_engine.ready:
                             await asyncio.to_thread(duplex_engine.select_voice, vp)
                         await send_json({"type": "voice.selected", "voice_id": active_voice})
+                elif mtype == "avatar.select":
+                    aid = str(msg.get("avatar_id", "off"))
+                    if aid in ("off", "bob-robot", "bob-f", "bob-m"):
+                        active_avatar = aid
+                        if avatar_engine and avatar_engine.ready and aid in ("bob-f", "bob-m"):
+                            await asyncio.to_thread(avatar_engine.prepare_avatar, aid)
+                        await send_json({"type": "avatar.selected", "avatar_id": active_avatar})
                 elif mtype == "duflex.update":
                     if isinstance(msg.get("duflex"), dict):
                         role = msg["duflex"].get("role")

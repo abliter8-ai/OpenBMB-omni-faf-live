@@ -17,6 +17,7 @@
     mediaMode: "none", // "none" | "camera" | "screen"
     facingMode: "environment",
     callState: "idle", // idle | listening | thinking | tool_call | speaking
+    avatarId: localStorage.getItem("faf_avatar_id") || "off",
     voiceId: "british-male",
     voices: [],
     duflex: {
@@ -31,6 +32,7 @@
     micStream: null,
     audioCtx: null,
     analyser: null,
+    outAnalyser: null,
     workletNode: null,
     frameTimer: null,
     recognition: null,
@@ -55,6 +57,15 @@
     body: document.body,
     statusPill: $("statusPill"),
     statusText: $("statusText"),
+    avatarBtn: $("avatarBtn"),
+    avatarBtnLabel: $("avatarBtnLabel"),
+    avatarGrid: $("avatarGrid"),
+    avatarStage: $("avatarStage"),
+    robotCanvas: $("robotCanvas"),
+    photoAvatarWrap: $("photoAvatarWrap"),
+    photoAvatarImg: $("photoAvatarImg"),
+    photoAvatarCanvas: $("photoAvatarCanvas"),
+    avatarModeBadge: $("avatarModeBadge"),
     voiceBtn: $("voiceBtn"),
     voiceBtnLabel: $("voiceBtnLabel"),
     captionsBtn: $("captionsBtn"),
@@ -117,6 +128,7 @@
   function closeSheet(id) {
     $(id).hidden = true;
   }
+  el.avatarBtn.addEventListener("click", () => openSheet("avatarSheet"));
   el.voiceBtn.addEventListener("click", () => openSheet("voiceSheet"));
   el.captionsBtn.addEventListener("click", () => openSheet("captionsSheet"));
   el.settingsBtn.addEventListener("click", () => openSheet("settingsSheet"));
@@ -126,7 +138,7 @@
   });
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
-      ["captionsSheet", "voiceSheet", "settingsSheet"].forEach(closeSheet);
+      ["captionsSheet", "voiceSheet", "avatarSheet", "settingsSheet"].forEach(closeSheet);
     }
   });
 
@@ -161,6 +173,9 @@
     if (st.telemetry) {
       el.telTtft.textContent = st.telemetry.last_ttft_ms != null ? `${st.telemetry.last_ttft_ms} ms` : "—";
       el.telToks.textContent = st.telemetry.last_tok_s != null ? `${st.telemetry.last_tok_s} tok/s` : "—";
+    }
+    if (avatarCtrl) {
+      avatarCtrl.setServerStatus(st.avatar_live, st.avatar_engine);
     }
   }
 
@@ -419,6 +434,8 @@
       }
     } else if (msg.type === "audio.pcm24") {
       playPcm24Base64(msg.data, msg.sr || 24000);
+    } else if (msg.type === "avatar.frame") {
+      if (avatarCtrl) avatarCtrl.pushFrame(msg.data, msg.ts);
     } else if (msg.type === "error") {
       appendTranscript("tool", `⚠ ${msg.message}`);
       showFloatingCaption(`Error: ${msg.message}`);
@@ -462,7 +479,13 @@
     ab.copyToChannel(f32, 0);
     const src = state.audioCtx.createBufferSource();
     src.buffer = ab;
-    src.connect(state.audioCtx.destination);
+    if (!state.outAnalyser) {
+      state.outAnalyser = state.audioCtx.createAnalyser();
+      state.outAnalyser.fftSize = 128;
+      state.outAnalyser.smoothingTimeConstant = 0.45;
+      state.outAnalyser.connect(state.audioCtx.destination);
+    }
+    src.connect(state.outAnalyser);
     // 100ms initial turn jitter cushion (native HIP ticks finish in ~600-750ms < 1000ms)
     const at = contiguous ? state.playbackEnd : now + 0.10;
     src.start(at);
@@ -479,6 +502,7 @@
     }
     state.activeSources = [];
     state.playbackEnd = 0;
+    if (avatarCtrl) avatarCtrl.clearFrames();
   }
 
   function speakFallback(text) {
@@ -783,6 +807,7 @@
     wsSend({
       type: "session.start",
       voice_id: state.voiceId,
+      avatar_id: state.avatarId,
       duflex: state.duflex,
       video_enabled: initialMedia !== "none",
     });
@@ -991,6 +1016,89 @@
     }
   }
 
+  // ---------- Opt-in Avatar Stage (Bob Robot WebGL / Bob F / Bob M) ----------
+  const outFreqBins = new Uint8Array(64);
+  let avatarCtrl = null;
+
+  function getOutputBands() {
+    if (state.outAnalyser && state.activeSources.length > 0) {
+      state.outAnalyser.getByteFrequencyData(outFreqBins);
+      let low = 0, mid = 0, tot = 0;
+      for (let i = 0; i < 8; i++) low += outFreqBins[i];
+      for (let i = 8; i < 28; i++) mid += outFreqBins[i];
+      for (let i = 0; i < 32; i++) tot += outFreqBins[i];
+      return {
+        energy: Math.min(1, tot / (32 * 96)),
+        low: Math.min(1, low / (8 * 120)),
+        mid: Math.min(1, mid / (20 * 100)),
+      };
+    }
+    if (state.callState === "speaking") {
+      const e = Math.min(1, state.smoothEnergy * 1.1);
+      return { energy: e, low: e * 0.85, mid: e * 0.7 };
+    }
+    return { energy: state.smoothEnergy * 0.25, low: 0, mid: 0 };
+  }
+
+  function renderAvatarPicker() {
+    if (!avatarCtrl || !el.avatarGrid) return;
+    el.avatarGrid.innerHTML = "";
+    const cur = avatarCtrl.getMeta(state.avatarId);
+    el.avatarBtnLabel.textContent = cur.label;
+    el.body.dataset.avatar = state.avatarId === "off" ? "off" : "on";
+    for (const item of avatarCtrl.list()) {
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "avatar-card" + (item.id === state.avatarId ? " is-selected" : "");
+      const thumb = item.thumb
+        ? `<img class="avatar-thumb" src="${item.thumb}" alt="${item.title}">`
+        : `<div class="avatar-thumb" aria-hidden="true">✦</div>`;
+      card.innerHTML = `
+        ${thumb}
+        <div>
+          <div class="avatar-card-title">${item.title}</div>
+          <div class="avatar-card-sub">${item.subtitle}</div>
+        </div>
+      `;
+      card.addEventListener("click", async () => {
+        state.avatarId = item.id;
+        localStorage.setItem("faf_avatar_id", item.id);
+        await avatarCtrl.setAvatar(item.id);
+        renderAvatarPicker();
+        wsSend({ type: "avatar.select", avatar_id: item.id });
+        closeSheet("avatarSheet");
+      });
+      el.avatarGrid.appendChild(card);
+    }
+  }
+
+  async function initAvatarModule() {
+    try {
+      const mod = await import("/static/avatar.js?v=4");
+      avatarCtrl = new mod.AvatarController({
+        stageEl: el.avatarStage,
+        robotCanvas: el.robotCanvas,
+        photoWrap: el.photoAvatarWrap,
+        photoImg: el.photoAvatarImg,
+        photoCanvas: el.photoAvatarCanvas,
+        badgeEl: el.avatarModeBadge,
+        getCallState: () => state.callState,
+        getAudioBands: getOutputBands,
+      });
+      window.addEventListener("resize", () => avatarCtrl.resize());
+      renderAvatarPicker();
+      if (state.avatarId !== "off") {
+        await avatarCtrl.setAvatar(state.avatarId);
+      }
+      if (state.lastStatus) {
+        avatarCtrl.setServerStatus(state.lastStatus.avatar_live, state.lastStatus.avatar_engine);
+      }
+    } catch (err) {
+      console.error("[faf live] Avatar module load failed:", err);
+    }
+  }
+  initAvatarModule();
+
   initAuroraRenderer();
   window.addEventListener("resize", resizeAurora);
   resizeAurora();
@@ -1065,6 +1173,10 @@
       g2.addColorStop(1, "rgba(0, 0, 0, 0)");
       ctx2d.fillStyle = g2;
       ctx2d.fillRect(0, H * 0.45, W, H * 0.55);
+    }
+
+    if (avatarCtrl) {
+      avatarCtrl.render(t, E);
     }
 
     requestAnimationFrame(renderFrame);
