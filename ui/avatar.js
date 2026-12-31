@@ -221,6 +221,7 @@ export class AvatarController {
     this.lastFrameDraw = 0;
     this.serverAvatarLive = false;
     this.serverEngineName = null;
+    this.robotFallbackLoops = false;
     this.activeLoopSlot = 0;
     this.activeLoopKey = null;
     this.loopReqSeq = 0;
@@ -257,7 +258,7 @@ export class AvatarController {
     if (!this.badgeEl) return;
     const meta = this.getMeta(this.avatarId);
     if (meta.kind === "webgl") {
-      this.badgeEl.textContent = "WebGL · Local";
+      this.badgeEl.textContent = this.robotFallbackLoops ? "Loops · Zero GPU" : "WebGL · Local";
       this.badgeEl.hidden = false;
     } else if (meta.kind === "photo") {
       const name = engineName || this.serverEngineName || "FlashHead";
@@ -288,11 +289,20 @@ export class AvatarController {
     this._syncBadge();
 
     if (meta.kind === "webgl") {
-      this._stopLoops();
-      this.photoWrap.hidden = true;
-      this.robotCanvas.hidden = false;
-      await this._ensureRobotScene();
-      this.resize();
+      if (this.robotFallbackLoops) {
+        this.robotCanvas.hidden = true;
+        this.photoWrap.hidden = false;
+        this.photoImg.src = meta.thumb;
+        this.photoCanvas.style.opacity = "0";
+        this._preloadAvatarLoops(next);
+        this._syncLoopState(this.getCallState());
+      } else {
+        this._stopLoops();
+        this.photoWrap.hidden = true;
+        this.robotCanvas.hidden = false;
+        await this._ensureRobotScene();
+        this.resize();
+      }
     } else {
       this.robotCanvas.hidden = true;
       this.photoWrap.hidden = false;
@@ -329,7 +339,8 @@ export class AvatarController {
   }
 
   _syncLoopState(callState) {
-    if (this.photoLoops.length < 2 || this.getMeta(this.avatarId).kind !== "photo") return;
+    const useLoops = this.getMeta(this.avatarId).kind === "photo" || this.robotFallbackLoops;
+    if (this.photoLoops.length < 2 || !useLoops) return;
     const loopState = this._loopStateFor(callState);
     const key = `${this.avatarId}:${loopState}`;
     if (key === this.activeLoopKey) return;
@@ -489,10 +500,16 @@ export class AvatarController {
       this.robotLoaded = true;
       this.resize();
     } catch (err) {
-      console.error("[faf live] Robot Bob WebGL init failed:", err);
-      if (this.badgeEl) {
-        this.badgeEl.textContent = "WebGL unavailable";
-        this.badgeEl.hidden = false;
+      console.warn("[faf live] Robot Bob WebGL unavailable, falling back to loops:", err);
+      this.robotFallbackLoops = true;
+      if (this.avatarId === "bob-robot") {
+        this.robotCanvas.hidden = true;
+        this.photoWrap.hidden = false;
+        this.photoImg.src = AVATAR_META["bob-robot"].thumb;
+        this.photoCanvas.style.opacity = "0";
+        this._preloadAvatarLoops("bob-robot");
+        this._syncLoopState(this.getCallState());
+        this._syncBadge();
       }
     } finally {
       this.robotLoading = false;
@@ -529,7 +546,7 @@ export class AvatarController {
     const callState = this.getCallState();
     const bands = this.getAudioBands ? this.getAudioBands() : { energy: smoothEnergy, low: smoothEnergy, mid: smoothEnergy * 0.7 };
 
-    if (meta.kind === "webgl" && this.robotLoaded && this.renderer) {
+    if (meta.kind === "webgl" && !this.robotFallbackLoops && this.robotLoaded && this.renderer) {
       drawVisorMatrix(
         this.visorCtx,
         this.visorCanvas.width,
@@ -549,7 +566,7 @@ export class AvatarController {
       this.rootGroup.rotation.x = Math.cos(t * 0.8) * 0.025 - speakBoost * 0.04;
       this.rootGroup.rotation.z = Math.sin(t * 0.55) * 0.016 + Math.cos(t * 3.1) * speakBoost * 0.022;
       this.renderer.render(this.scene, this.camera);
-    } else if (meta.kind === "photo") {
+    } else if (meta.kind === "photo" || (meta.kind === "webgl" && this.robotFallbackLoops)) {
       this._syncLoopState(callState);
       // Subtle breathing halo on portrait frame
       const halo = Math.min(1, 0.22 + bands.energy * 0.75);
