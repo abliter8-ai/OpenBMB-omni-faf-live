@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css?v=6">
+  <link rel="stylesheet" href="/static/styles.css?v=7">
   <script type="importmap">
     {
       "imports": {
@@ -96,6 +96,8 @@
           <canvas id="robotCanvas" hidden></canvas>
           <div class="photo-avatar-wrap" id="photoAvatarWrap" hidden>
             <img id="photoAvatarImg" alt="Avatar" src="/static/avatars/bob-f.jpg">
+            <video id="photoLoopA" class="avatar-loop-video" playsinline muted loop preload="auto"></video>
+            <video id="photoLoopB" class="avatar-loop-video" playsinline muted loop preload="auto"></video>
             <canvas id="photoAvatarCanvas"></canvas>
           </div>
           <span class="avatar-mode-badge" id="avatarModeBadge" hidden>WebGL · Local</span>
@@ -295,6 +297,6 @@
   </aside>
 
   <canvas id="captureCanvas" hidden></canvas>
-  <script src="/static/app.js?v=14"></script>
+  <script src="/static/app.js?v=15"></script>
 </body>
 </html>

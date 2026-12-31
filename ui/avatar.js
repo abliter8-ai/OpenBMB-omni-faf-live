@@ -195,6 +195,7 @@ export class AvatarController {
     this.robotCanvas = opts.robotCanvas;
     this.photoWrap = opts.photoWrap;
     this.photoImg = opts.photoImg;
+    this.photoLoops = opts.photoLoops || [];
     this.photoCanvas = opts.photoCanvas;
     this.badgeEl = opts.badgeEl;
     this.getCallState = opts.getCallState;
@@ -220,6 +221,10 @@ export class AvatarController {
     this.lastFrameDraw = 0;
     this.serverAvatarLive = false;
     this.serverEngineName = null;
+    this.activeLoopSlot = 0;
+    this.activeLoopKey = null;
+    this.loopReqSeq = 0;
+    this.preloadedAvatars = new Set();
 
     window.__bobAvatar = {
       setVisor: (patch) => {
@@ -258,7 +263,7 @@ export class AvatarController {
       const name = engineName || this.serverEngineName || "FlashHead";
       this.badgeEl.textContent = this.serverAvatarLive
         ? `Live · ${name}`
-        : "Portrait · Live worker idle";
+        : "Loops · Zero GPU";
       this.badgeEl.hidden = false;
     } else {
       this.badgeEl.hidden = true;
@@ -271,6 +276,7 @@ export class AvatarController {
     this.frameQueue.length = 0;
 
     if (next === "off") {
+      this._stopLoops();
       this.stageEl.hidden = true;
       this.robotCanvas.hidden = true;
       this.photoWrap.hidden = true;
@@ -282,6 +288,7 @@ export class AvatarController {
     this._syncBadge();
 
     if (meta.kind === "webgl") {
+      this._stopLoops();
       this.photoWrap.hidden = true;
       this.robotCanvas.hidden = false;
       await this._ensureRobotScene();
@@ -291,6 +298,76 @@ export class AvatarController {
       this.photoWrap.hidden = false;
       this.photoImg.src = meta.poster;
       this.photoCanvas.style.opacity = "0";
+      this._preloadAvatarLoops(next);
+      this._syncLoopState(this.getCallState());
+    }
+  }
+
+  _loopStateFor(callState) {
+    if (callState === "thinking") return "thinking";
+    if (callState === "tool_call") return "tool_call";
+    return "listening";
+  }
+
+  _stopLoops() {
+    this.loopReqSeq++;
+    this.activeLoopKey = null;
+    for (const v of this.photoLoops) {
+      if (!v) continue;
+      v.classList.remove("is-active");
+      v.pause();
+    }
+  }
+
+  _preloadAvatarLoops(avatarId) {
+    if (this.preloadedAvatars.has(avatarId)) return;
+    this.preloadedAvatars.add(avatarId);
+    for (const st of ["listening", "thinking", "tool_call"]) {
+      const url = `/static/avatars/loops/${avatarId}-${st}.mp4`;
+      fetch(url, { priority: "low" }).catch(() => {});
+    }
+  }
+
+  _syncLoopState(callState) {
+    if (this.photoLoops.length < 2 || this.getMeta(this.avatarId).kind !== "photo") return;
+    const loopState = this._loopStateFor(callState);
+    const key = `${this.avatarId}:${loopState}`;
+    if (key === this.activeLoopKey) return;
+    this.activeLoopKey = key;
+
+    const seq = ++this.loopReqSeq;
+    const nextSlot = 1 - this.activeLoopSlot;
+    const nextVid = this.photoLoops[nextSlot];
+    const prevVid = this.photoLoops[this.activeLoopSlot];
+    const url = `/static/avatars/loops/${this.avatarId}-${loopState}.mp4`;
+
+    const activate = () => {
+      if (seq !== this.loopReqSeq) return;
+      nextVid.play().catch(() => {});
+      nextVid.classList.add("is-active");
+      prevVid.classList.remove("is-active");
+      this.activeLoopSlot = nextSlot;
+      setTimeout(() => {
+        if (seq === this.loopReqSeq && prevVid !== nextVid) prevVid.pause();
+      }, 320);
+    };
+
+    nextVid.oncanplay = null;
+    nextVid.onerror = () => {
+      if (seq === this.loopReqSeq) nextVid.classList.remove("is-active");
+    };
+    if (nextVid.dataset.loopUrl !== url) {
+      nextVid.dataset.loopUrl = url;
+      nextVid.src = url;
+      nextVid.currentTime = 0;
+      nextVid.oncanplay = () => {
+        nextVid.oncanplay = null;
+        activate();
+      };
+      nextVid.load();
+    } else {
+      nextVid.currentTime = 0;
+      activate();
     }
   }
 
@@ -473,6 +550,7 @@ export class AvatarController {
       this.rootGroup.rotation.z = Math.sin(t * 0.55) * 0.016 + Math.cos(t * 3.1) * speakBoost * 0.022;
       this.renderer.render(this.scene, this.camera);
     } else if (meta.kind === "photo") {
+      this._syncLoopState(callState);
       // Subtle breathing halo on portrait frame
       const halo = Math.min(1, 0.22 + bands.energy * 0.75);
       this.photoWrap.style.setProperty("--avatar-glow", halo.toFixed(3));

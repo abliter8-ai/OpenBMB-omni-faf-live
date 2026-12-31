@@ -64,6 +64,8 @@
     robotCanvas: $("robotCanvas"),
     photoAvatarWrap: $("photoAvatarWrap"),
     photoAvatarImg: $("photoAvatarImg"),
+    photoLoopA: $("photoLoopA"),
+    photoLoopB: $("photoLoopB"),
     photoAvatarCanvas: $("photoAvatarCanvas"),
     avatarModeBadge: $("avatarModeBadge"),
     voiceBtn: $("voiceBtn"),
@@ -1074,12 +1076,13 @@
 
   async function initAvatarModule() {
     try {
-      const mod = await import("/static/avatar.js?v=4");
+      const mod = await import("/static/avatar.js?v=5");
       avatarCtrl = new mod.AvatarController({
         stageEl: el.avatarStage,
         robotCanvas: el.robotCanvas,
         photoWrap: el.photoAvatarWrap,
         photoImg: el.photoAvatarImg,
+        photoLoops: [el.photoLoopA, el.photoLoopB].filter(Boolean),
         photoCanvas: el.photoAvatarCanvas,
         badgeEl: el.avatarModeBadge,
         getCallState: () => state.callState,
