@@ -741,8 +741,11 @@ def mount_faf_live(
                         pass
                 coop_ctrl.publish(
                     live_active=True,
+                    step_in_flight=True,
                     pending_audio_ms=len(pcm_buf) / 32.0,
-                    next_deadline_ms_from_now=1000.0,
+                    next_deadline_ms_from_now=max(0.0, 1000.0 - (len(pcm_buf) / 32.0)),
+                    step_est_ms=float(telemetry.get("last_ttft_ms") or 500.0),
+                    assistant_speaking=(server_playback_end_mono > time.monotonic()),
                     force=True,
                 )
                 res = await asyncio.to_thread(
@@ -923,8 +926,11 @@ def mount_faf_live(
                 last_step_end_mono = time.monotonic()
                 coop_ctrl.publish(
                     live_active=(len(pcm_buf) >= coop_lead_bytes),
+                    step_in_flight=False,
                     pending_audio_ms=len(pcm_buf) / 32.0,
                     next_deadline_ms_from_now=max(0.0, 1000.0 - (len(pcm_buf) / 32.0)),
+                    step_est_ms=float(telemetry.get("last_ttft_ms") or 500.0),
+                    assistant_speaking=(server_playback_end_mono > time.monotonic()),
                     force=True,
                 )
                 await _maybe_drain_expert_without_mic()
@@ -1267,11 +1273,15 @@ def mount_faf_live(
                                 flush=True,
                             )
                         mic_stats["pending_samples"] = len(pcm_buf) // 2
-                        if duplex_active and coop_ctrl.enabled and len(pcm_buf) >= coop_lead_bytes:
+                        if duplex_active and coop_ctrl.enabled:
+                            in_flight = (duplex_step_task is not None and not duplex_step_task.done())
                             coop_ctrl.publish(
-                                live_active=True,
+                                live_active=(in_flight or len(pcm_buf) >= coop_lead_bytes),
+                                step_in_flight=in_flight,
                                 pending_audio_ms=len(pcm_buf) / 32.0,
                                 next_deadline_ms_from_now=max(0.0, 1000.0 - (len(pcm_buf) / 32.0)),
+                                step_est_ms=float(telemetry.get("last_ttft_ms") or 500.0),
+                                assistant_speaking=(server_playback_end_mono > time.monotonic()),
                             )
                         # 1.0 second of 16 kHz mono int16 = 32,000 bytes
                         if duplex_active and len(pcm_buf) >= 32000 and (duplex_step_task is None or duplex_step_task.done()):
