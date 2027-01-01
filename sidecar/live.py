@@ -444,9 +444,23 @@ def mount_faf_live(
         }
         history: list[dict[str, Any]] = []
         telemetry = {"frames_received": 0, "audio_chunks_received": 0, "last_ttft_ms": None, "last_tok_s": None}
+        mic_stats: dict[str, Any] = {
+            "received_samples": 0,
+            "real_mic_samples": 0,
+            "silence_injected_samples": 0,
+            "processed_samples": 0,
+            "discarded_samples": 0,
+            "discarded_voiced_samples": 0,
+            "backlog_trim_events": 0,
+            "pending_samples": 0,
+            "max_queued_audio_age_ms": 0.0,
+            "captured_samples_reported": 0,
+            "missing_audio_ms": 0.0,
+        }
         latest_frame_ts: float | None = None
         latest_frame_jpeg: bytes | None = None
         pcm_buf = bytearray()
+        pcm_chunk_arrivals: deque[tuple[float, int]] = deque()
         audio_rate_t0: float | None = None
         audio_rate_bytes = 0
         duplex_active = False
@@ -593,8 +607,7 @@ def mount_faf_live(
             if duplex_step_task is not None and not duplex_step_task.done():
                 return
             if len(pcm_buf) >= 32000:
-                chunk = bytes(pcm_buf[:32000])
-                del pcm_buf[:32000]
+                chunk = _consume_pcm_bytes(32000)
                 _launch_duplex_step(chunk, is_real_mic=True)
                 return
             if typed_queue:
@@ -603,9 +616,35 @@ def mount_faf_live(
             if client_mic_muted and expert_mgr.has_ready_delivery() and _playback_is_idle(time.monotonic()) and not tag_filter.in_tag:
                 _launch_duplex_step(bytes(32000), is_real_mic=False)
 
+        def _consume_pcm_bytes(nbytes: int) -> bytes:
+            chunk = bytes(pcm_buf[:nbytes])
+            del pcm_buf[:nbytes]
+            rem = nbytes
+            now_m = time.monotonic()
+            while rem > 0 and pcm_chunk_arrivals:
+                arr_t, arr_n = pcm_chunk_arrivals[0]
+                age_ms = (now_m - arr_t) * 1000.0
+                if age_ms > mic_stats["max_queued_audio_age_ms"]:
+                    mic_stats["max_queued_audio_age_ms"] = round(age_ms, 1)
+                if arr_n <= rem:
+                    pcm_chunk_arrivals.popleft()
+                    rem -= arr_n
+                else:
+                    pcm_chunk_arrivals[0] = (arr_t, arr_n - rem)
+                    rem = 0
+            mic_stats["pending_samples"] = len(pcm_buf) // 2
+            return chunk
+
         def _launch_duplex_step(pcm_chunk_bytes: bytes, *, is_real_mic: bool) -> None:
             import numpy as np
             nonlocal duplex_step_task, last_user_speech_mono, quiet_chunks
+            nsamp = len(pcm_chunk_bytes) // 2
+            mic_stats["processed_samples"] += nsamp
+            if is_real_mic:
+                mic_stats["real_mic_samples"] += nsamp
+            else:
+                mic_stats["silence_injected_samples"] += nsamp
+            mic_stats["pending_samples"] = len(pcm_buf) // 2
             i16 = np.frombuffer(pcm_chunk_bytes, dtype=np.int16)
             f32 = i16.astype(np.float32) / 32768.0
             chunk_rms = float(np.sqrt(np.mean(f32 * f32))) if f32.size else 0.0
@@ -642,7 +681,7 @@ def mount_faf_live(
                 "avatar_live": bool(avatar_engine and avatar_engine.ready),
                 "avatar_engine": avatar_engine.name if avatar_engine else None,
                 "token2wav_live": duplex_live or (vocoder_backend_name != "mock"),
-                "telemetry": telemetry,
+                "telemetry": {**telemetry, "mic": dict(mic_stats)},
             })
             await send_json(st)
             return st
@@ -1077,6 +1116,9 @@ def mount_faf_live(
                             schemas = await tool_registry.get_schemas(is_cf_guest=is_cf_guest)
                             sys_prompt = sys_prompt + build_duplex_tools_prompt(schemas)
                         pcm_buf.clear()
+                        pcm_chunk_arrivals.clear()
+                        for k in mic_stats:
+                            mic_stats[k] = 0.0 if isinstance(mic_stats[k], float) else 0
                         audio_rate_t0 = time.monotonic()
                         audio_rate_bytes = 0
                         duplex_starting = True
@@ -1088,8 +1130,7 @@ def mount_faf_live(
                         print(f"[ws] session.start gen={expert_mgr.session_gen} profile={expert_mgr.profile} voice={active_voice} video={bool(msg.get('video_enabled'))} buffered={len(pcm_buf)}B", flush=True)
                         # Immediately process if a full 1s chunk already arrived during session startup
                         if duplex_active and len(pcm_buf) >= 32000 and (duplex_step_task is None or duplex_step_task.done()):
-                            chunk = bytes(pcm_buf[:32000])
-                            del pcm_buf[:32000]
+                            chunk = _consume_pcm_bytes(32000)
                             _launch_duplex_step(chunk, is_real_mic=True)
                     await emit_status()
                     await send_json({"type": "state", "state": "listening"})
@@ -1161,23 +1202,62 @@ def mount_faf_live(
                     if telemetry["frames_received"] % 5 == 1:
                         await send_json({"type": "telemetry", "telemetry": telemetry})
                 elif mtype == "audio.pcm16":
+                    if duplex_engine and duplex_engine.ready and not _owns_voice():
+                        continue
                     telemetry["audio_chunks_received"] += 1
+                    if isinstance(msg.get("captured_samples"), int):
+                        mic_stats["captured_samples_reported"] = max(
+                            mic_stats["captured_samples_reported"], int(msg["captured_samples"])
+                        )
                     if (duplex_active or duplex_starting) and duplex_engine and msg.get("data"):
                         try:
+                            import numpy as np
                             raw_pcm = base64.b64decode(msg["data"])
                             pcm_buf.extend(raw_pcm)
+                            now_m = time.monotonic()
+                            pcm_chunk_arrivals.append((now_m, len(raw_pcm)))
                             audio_rate_bytes += len(raw_pcm)
+                            mic_stats["received_samples"] += len(raw_pcm) // 2
                         except Exception:
-                            pass
+                            raw_pcm = b""
                         # Keep buffer fresh: drop stale backlog past 2s so live latency never drifts
                         if len(pcm_buf) > 64000:
-                            del pcm_buf[:-32000]
+                            drop_n = len(pcm_buf) - 32000
+                            dropped = bytes(pcm_buf[:drop_n])
+                            del pcm_buf[:drop_n]
+                            rem = drop_n
+                            while rem > 0 and pcm_chunk_arrivals:
+                                _, an = pcm_chunk_arrivals[0]
+                                if an <= rem:
+                                    pcm_chunk_arrivals.popleft()
+                                    rem -= an
+                                else:
+                                    pcm_chunk_arrivals[0] = (pcm_chunk_arrivals[0][0], an - rem)
+                                    rem = 0
+                            disc_s = drop_n // 2
+                            mic_stats["discarded_samples"] += disc_s
+                            mic_stats["backlog_trim_events"] += 1
+                            voiced_s = 0
+                            for off in range(0, len(dropped) - 3199, 3200):
+                                seg = np.frombuffer(dropped[off : off + 3200], dtype=np.int16).astype(np.float32) / 32768.0
+                                if float(np.sqrt(np.mean(seg * seg))) >= speech_rms_thresh:
+                                    voiced_s += 1600
+                            mic_stats["discarded_voiced_samples"] += voiced_s
+                            mic_stats["missing_audio_ms"] = round(mic_stats["discarded_samples"] / 16.0, 1)
+                            print(
+                                f"[duplex.mic.trim] dropped_ms={round(disc_s/16.0,1)} "
+                                f"voiced_ms={round(voiced_s/16.0,1)} total_dropped_ms={mic_stats['missing_audio_ms']}",
+                                flush=True,
+                            )
+                        mic_stats["pending_samples"] = len(pcm_buf) // 2
                         # 1.0 second of 16 kHz mono int16 = 32,000 bytes
                         if duplex_active and len(pcm_buf) >= 32000 and (duplex_step_task is None or duplex_step_task.done()):
-                            chunk = bytes(pcm_buf[:32000])
-                            del pcm_buf[:32000]
+                            chunk = _consume_pcm_bytes(32000)
                             _launch_duplex_step(chunk, is_real_mic=True)
                 elif mtype == "user.utterance":
+                    if duplex_engine and duplex_engine.ready and not _owns_voice():
+                        await send_json({"type": "error", "code": "voice_busy", "message": "Voice session owned by another caller."})
+                        continue
                     text = str(msg.get("text") or "").strip()
                     if not text:
                         continue
@@ -1187,8 +1267,7 @@ def mount_faf_live(
                         typed_queue.append(text)
                         if duplex_step_task is None or duplex_step_task.done():
                             if len(pcm_buf) >= 32000:
-                                chunk = bytes(pcm_buf[:32000])
-                                del pcm_buf[:32000]
+                                chunk = _consume_pcm_bytes(32000)
                                 _launch_duplex_step(chunk, is_real_mic=True)
                             else:
                                 _launch_duplex_step(bytes(32000), is_real_mic=False)
@@ -1223,8 +1302,10 @@ def mount_faf_live(
                     server_playback_end_mono = 0.0
                     client_playing = False
                     if duplex_active and duplex_engine and _owns_voice():
+                        print(f"[duplex.mic.summary] {json.dumps(mic_stats)}", flush=True)
                         duplex_active = False
                         pcm_buf.clear()
+                        pcm_chunk_arrivals.clear()
                         voice_owner["session_id"] = None
                         await asyncio.to_thread(duplex_engine.stop_session)
                     if active_task and not active_task.done():
@@ -1243,6 +1324,7 @@ def mount_faf_live(
             if _owns_voice():
                 try:
                     if duplex_active and duplex_engine:
+                        print(f"[duplex.mic.summary] {json.dumps(mic_stats)}", flush=True)
                         duplex_active = False
                         await asyncio.shield(asyncio.to_thread(duplex_engine.stop_session))
                 finally:
