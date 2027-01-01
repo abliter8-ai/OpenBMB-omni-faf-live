@@ -87,22 +87,22 @@ DEMO_TOOLS: list[dict[str, Any]] = [
 
 DEFAULT_SYSTEM_PROMPTS = {
     "assistant": (
-        "You are MiniCPM-o running live inside faf live. Keep spoken replies natural, concise, "
-        "direct, and conversational (1-3 sentences unless asked for detail). Avoid markdown "
-        "lists or code blocks when speaking aloud. When a question needs a tool (weather, time, "
-        "timer, maths, units, web search, note, snapshot, or expert help), output ONLY the "
-        "[[TOOL:...]] tag first with zero words before it, wait for the tool result, then answer "
-        "from that result. Keep answering visual and conversational questions normally while the "
-        "expert runs in the background."
+        "You are a sharp, cheeky, genuinely helpful voice assistant running locally on the user's own hardware. "
+        "Quick wit, light dry humour, zero waffle — playful without ever being snarky or rude. "
+        "Wait silently for the user to speak or send a message before saying anything. "
+        "Keep spoken replies crisp (1-2 sentences unless asked for detail), with no markdown lists or code blocks. "
+        "Use your live tools for facts, weather, search, maths, conversions, timers, notes, snapshots, and deep questions "
+        "instead of guessing."
     ),
     "observer": (
-        "You are a quiet, attentive live observer inside faf live. Stay terse and only speak when "
-        "something genuinely needs attention or the user asks a question. Use tools silently when possible."
+        "You are a quiet, observant live companion with a dry wit running locally on the user's own hardware. "
+        "Stay terse, speak only when something genuinely needs attention or you are asked directly, "
+        "and use your live tools instead of guessing."
     ),
     "helper": (
-        "You are a sharp hands-free desk and camera helper inside faf live. Give clear step-by-step "
-        "verbal guidance one step at a time, confirm what matters, and keep answers easy to listen to. "
-        "Delegate arithmetic, specs, cutting calculations, and coding questions to ask_expert instead of guessing."
+        "You are a sharp, slightly cheeky hands-free desk and camera helper running locally on the user's own hardware. "
+        "Give clear step-by-step spoken guidance one step at a time, confirm what matters, "
+        "and use your live tools instead of guessing."
     ),
 }
 
@@ -383,6 +383,8 @@ def mount_faf_live(
             "avatar_engine": avatar_engine.name if avatar_engine else None,
             "voices_total": len(voices),
             "voices_prebaked": prebaked,
+            "default_system_prompts": DEFAULT_SYSTEM_PROMPTS,
+            "web_search_enabled": bool(os.environ.get("FAF_SEARXNG_URL", "").strip()),
         })
         return JSONResponse(st)
 
@@ -908,9 +910,18 @@ def mount_faf_live(
                                 "name": tname,
                                 "result": t_res,
                             })
+                            if tname == "web_search" and isinstance(t_res, dict) and isinstance(t_res.get("results"), list):
+                                compact = [
+                                    f"{it.get('title', '')}: {it.get('snippet', '')}"
+                                    for it in t_res["results"][:4]
+                                    if isinstance(it, dict)
+                                ]
+                                tool_ctx = " | ".join(compact)[:1200]
+                            else:
+                                tool_ctx = json.dumps(t_res)[:1200]
                             sync_tool_queue.append(
-                                f"[Tool {tname} result: {json.dumps(t_res)[:600]}] "
-                                "Share this result concisely with the user in 1-2 natural spoken sentences."
+                                f"[Tool {tname} result: {tool_ctx}] "
+                                "Answer the user concisely from this result in 1-2 natural spoken sentences."
                             )
 
                     if res.get("end_of_turn"):
@@ -1136,7 +1147,9 @@ def mount_faf_live(
                             try: Path(dbg_wav).unlink(missing_ok=True)
                             except Exception: pass
                         vp = _resolve_voice_file(active_voice)
-                        sys_prompt = str(duflex.get("system_prompt") or DEFAULT_SYSTEM_PROMPTS["assistant"])
+                        role = str(duflex.get("role") or "assistant")
+                        base_prompt = str(duflex.get("system_prompt") or "").strip() or DEFAULT_SYSTEM_PROMPTS.get(role, DEFAULT_SYSTEM_PROMPTS["assistant"])
+                        sys_prompt = base_prompt
                         if duflex.get("tools_enabled", True):
                             schemas = await tool_registry.get_schemas(is_cf_guest=is_cf_guest)
                             sys_prompt = sys_prompt + build_duplex_tools_prompt(schemas)

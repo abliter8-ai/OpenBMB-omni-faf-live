@@ -1,14 +1,8 @@
 (() => {
   "use strict";
 
-  const ROLE_PROMPTS = {
-    assistant:
-      "You are MiniCPM-o running live inside faf live. Keep spoken replies natural, concise, direct, and conversational (1-3 sentences unless asked for detail). Avoid markdown lists or code blocks when speaking aloud. When a question needs a tool (weather, time, timer, maths, units, web search, note, snapshot, or expert help), output ONLY the [[TOOL:...]] tag first with zero words before it, wait for the tool result, then answer from that result. Keep answering visual and conversational questions normally while the expert runs in the background.",
-    observer:
-      "You are a quiet, attentive live observer inside faf live. Stay terse and only speak when something genuinely needs attention or the user asks a question. Use tools silently when possible.",
-    helper:
-      "You are a sharp hands-free desk and camera helper inside faf live. Give clear step-by-step verbal guidance one step at a time, confirm what matters, and keep answers easy to listen to. Delegate arithmetic, specs, cutting calculations, and coding questions to ask_expert instead of guessing.",
-  };
+  // Server owns DEFAULT_SYSTEM_PROMPTS (exposed via /api/status); browser sends overrides only if edited.
+  let defaultRolePrompts = {};
 
   const state = {
     inCall: false,
@@ -24,7 +18,7 @@
       role: "assistant",
       interruption: "instant",
       tools_enabled: true,
-      system_prompt: ROLE_PROMPTS.assistant,
+      system_prompt: "",
     },
     ttsFallback: true,
     ws: null,
@@ -129,7 +123,8 @@
     telAudio: $("telAudio"),
   };
 
-  el.systemPromptInput.value = state.duflex.system_prompt;
+  el.systemPromptInput.value = "";
+  el.systemPromptInput.placeholder = "Using server default prompt for selected role";
 
   // ---------- Sheets ----------
   function openSheet(id) {
@@ -189,6 +184,12 @@
 
   function updateStatusUI(st) {
     state.lastStatus = st;
+    if (st.default_system_prompts && typeof st.default_system_prompts === "object") {
+      defaultRolePrompts = st.default_system_prompts;
+      if (!state.duflex.system_prompt && el.systemPromptInput && document.activeElement !== el.systemPromptInput) {
+        el.systemPromptInput.value = defaultRolePrompts[state.duflex.role] || "";
+      }
+    }
     if (el.hostProfileBadge && (st.host_label || st.assistant_profile)) {
       const fullHost = String(st.host_label || "").trim();
       const shortHost = fullHost.replace(/\s*\([^)]*\)\s*/g, "").trim() || fullHost;
@@ -365,8 +366,8 @@
       document.querySelectorAll("#roleRow .seg-btn").forEach((b) => b.classList.remove("is-active"));
       btn.classList.add("is-active");
       state.duflex.role = btn.dataset.role;
-      state.duflex.system_prompt = ROLE_PROMPTS[btn.dataset.role] || ROLE_PROMPTS.assistant;
-      el.systemPromptInput.value = state.duflex.system_prompt;
+      state.duflex.system_prompt = "";
+      el.systemPromptInput.value = defaultRolePrompts[btn.dataset.role] || "";
       wsSend({ type: "duflex.update", duflex: state.duflex });
     });
   });
@@ -389,7 +390,9 @@
     if (!state.ttsFallback) stopSpeech();
   });
   el.systemPromptInput.addEventListener("change", () => {
-    state.duflex.system_prompt = el.systemPromptInput.value;
+    const val = el.systemPromptInput.value.trim();
+    const def = (defaultRolePrompts[state.duflex.role] || "").trim();
+    state.duflex.system_prompt = val === def ? "" : val;
     wsSend({ type: "duflex.update", duflex: state.duflex });
   });
 

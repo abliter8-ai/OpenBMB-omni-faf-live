@@ -98,19 +98,29 @@ def safe_calculate(expr: str) -> float:
 
 _UNIT_GROUPS: dict[str, dict[str, float]] = {
     "length": {
-        "mm": 0.001, "cm": 0.01, "m": 1.0, "km": 1000.0,
+        "mm": 0.001, "millimeter": 0.001, "millimeters": 0.001, "millimetre": 0.001, "millimetres": 0.001,
+        "cm": 0.01, "centimeter": 0.01, "centimeters": 0.01, "centimetre": 0.01, "centimetres": 0.01,
+        "m": 1.0, "meter": 1.0, "meters": 1.0, "metre": 1.0, "metres": 1.0,
+        "km": 1000.0, "kilometer": 1000.0, "kilometers": 1000.0, "kilometre": 1000.0, "kilometres": 1000.0,
         "in": 0.0254, "inch": 0.0254, "inches": 0.0254,
         "ft": 0.3048, "foot": 0.3048, "feet": 0.3048,
-        "yd": 0.9144, "yard": 0.9144, "mi": 1609.344, "mile": 1609.344, "miles": 1609.344,
+        "yd": 0.9144, "yard": 0.9144, "yards": 0.9144,
+        "mi": 1609.344, "mile": 1609.344, "miles": 1609.344,
     },
     "mass": {
-        "mg": 1e-6, "g": 0.001, "kg": 1.0, "t": 1000.0,
-        "oz": 0.028349523125, "lb": 0.45359237, "lbs": 0.45359237, "st": 6.35029318, "stone": 6.35029318,
+        "mg": 1e-6, "milligram": 1e-6, "milligrams": 1e-6,
+        "g": 0.001, "gram": 0.001, "grams": 0.001,
+        "kg": 1.0, "kilogram": 1.0, "kilograms": 1.0,
+        "t": 1000.0, "tonne": 1000.0, "tonnes": 1000.0,
+        "oz": 0.028349523125, "ounce": 0.028349523125, "ounces": 0.028349523125,
+        "lb": 0.45359237, "lbs": 0.45359237, "pound": 0.45359237, "pounds": 0.45359237,
+        "st": 6.35029318, "stone": 6.35029318,
     },
     "volume": {
-        "ml": 0.001, "l": 1.0, "litre": 1.0, "liter": 1.0,
-        "tsp": 0.00492892, "tbsp": 0.0147868, "floz": 0.0295735, "cup": 0.236588,
-        "pt": 0.473176, "pint": 0.568261, "gal": 3.78541, "gallon": 3.78541,
+        "ml": 0.001, "milliliter": 0.001, "milliliters": 0.001, "millilitre": 0.001, "millilitres": 0.001,
+        "l": 1.0, "litre": 1.0, "litres": 1.0, "liter": 1.0, "liters": 1.0,
+        "tsp": 0.00492892, "tbsp": 0.0147868, "floz": 0.0295735, "cup": 0.236588, "cups": 0.236588,
+        "pt": 0.473176, "pint": 0.568261, "pints": 0.568261, "gal": 3.78541, "gallon": 3.78541, "gallons": 3.78541,
     },
     "speed": {
         "mps": 1.0, "m/s": 1.0, "kph": 1 / 3.6, "km/h": 1 / 3.6, "mph": 0.44704, "knot": 0.514444, "knots": 0.514444,
@@ -123,8 +133,8 @@ _UNIT_GROUPS: dict[str, dict[str, float]] = {
 
 
 def convert_units(value: float, from_unit: str, to_unit: str) -> dict[str, Any]:
-    fu = from_unit.strip().lower()
-    tu = to_unit.strip().lower()
+    fu = re.sub(r"\s+", "", from_unit.strip().lower())
+    tu = re.sub(r"\s+", "", to_unit.strip().lower())
     # Temperature special case
     temp_map = {"c": "c", "celsius": "c", "f": "f", "fahrenheit": "f", "k": "k", "kelvin": "k"}
     if fu in temp_map and tu in temp_map:
@@ -270,6 +280,38 @@ class McpBridge:
             return {"error": f"MCP call failed: {exc}"}
 
 
+_WMO_WEATHER_CODES: dict[int, str] = {
+    0: "clear sky",
+    1: "mainly clear",
+    2: "partly cloudy",
+    3: "overcast",
+    45: "foggy",
+    48: "rime fog",
+    51: "light drizzle",
+    53: "drizzle",
+    55: "heavy drizzle",
+    56: "freezing drizzle",
+    57: "heavy freezing drizzle",
+    61: "light rain",
+    63: "rain",
+    65: "heavy rain",
+    66: "freezing rain",
+    67: "heavy freezing rain",
+    71: "light snow",
+    73: "snow",
+    75: "heavy snow",
+    77: "snow grains",
+    80: "light showers",
+    81: "showers",
+    82: "heavy showers",
+    85: "light snow showers",
+    86: "heavy snow showers",
+    95: "thunderstorm",
+    96: "thunderstorm with hail",
+    99: "severe thunderstorm with hail",
+}
+
+
 # ---------- Built-in Tool Registry ----------
 
 TOOL_TIERS: dict[str, str] = {
@@ -317,7 +359,7 @@ BUILTIN_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_weather",
-            "description": "Get the current weather and temperature for any city or location (no API key required).",
+            "description": "Get the current weather, temperature, wind, and sky condition for a city or place.",
             "parameters": {
                 "type": "object",
                 "properties": {"location": {"type": "string", "description": "City or place name"}},
@@ -329,7 +371,7 @@ BUILTIN_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calculate",
-            "description": "Evaluate an exact mathematical expression (arithmetic, powers, sqrt, trig, logs).",
+            "description": "Evaluate a single exact mathematical expression (arithmetic, powers, sqrt, trig, logs).",
             "parameters": {
                 "type": "object",
                 "properties": {"expression": {"type": "string", "description": "Math expression, e.g. '(149.99 * 1.23) / 4'"}},
@@ -341,7 +383,7 @@ BUILTIN_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "convert_units",
-            "description": "Convert between units of length, mass, volume, temperature, speed, or data size.",
+            "description": "Convert one quantity between units of length, mass, volume, temperature, speed, or data size.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -384,7 +426,7 @@ BUILTIN_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "ask_expert",
-            "description": "Delegate a hard reasoning, coding, maths, or specialist knowledge question to a larger local expert LLM.",
+            "description": "Hand a multi-step problem, engineering or planning question, coding/debugging task, or explicit expert request to the background expert model.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -425,7 +467,7 @@ BUILTIN_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_fleet_status_summary",
-            "description": "Return a short status summary of the local faf live and faf-server runtime.",
+            "description": "Check whether the voice assistant and local expert are online.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -581,39 +623,54 @@ class StreamingToolTagFilter:
 def build_duplex_tools_prompt(schemas: list[dict[str, Any]]) -> str:
     if not schemas:
         return ""
-    lines = [
-        "\n\nLive tools (to use any tool, your very first token MUST be [[TOOL: — output the tag alone):"
-    ]
+    instant_lines: list[str] = []
+    expert_line: str | None = None
+    tool_names: set[str] = set()
     for s in schemas:
         fn = s.get("function") or {}
         name = fn.get("name", "")
-        desc = (fn.get("description") or "").strip()
-        if name != "ask_expert":
-            desc = desc.split(".")[0]
+        tool_names.add(name)
+        desc = (fn.get("description") or "").strip().split(".")[0]
         props = list(((fn.get("parameters") or {}).get("properties") or {}).keys())
         args_hint = ", ".join(f'"{p}": ...' for p in props)
         if name == "ask_expert":
-            lines.append(
-                '- ask_expert(question, context): Async local expert call. Whenever the user says '
-                '"ask the expert", or asks multi-step arithmetic, cutting/rail calculations, unit conversions, '
-                'engineering specs, code, or debugging, your entire first output MUST begin verbatim with '
-                '[[TOOL:ask_expert {"question": "<the user question>"}]] and nothing before it. Do not solve '
-                'those calculations yourself; keep talking normally and the answer arrives automatically later.'
+            expert_line = (
+                "- ask_expert(question, context): Multi-step reasoning, cutting or layout plans, "
+                "engineering specs, coding/debugging, or whenever the user says 'ask the expert'. "
+                'Tag: [[TOOL:ask_expert {"question": "<self-contained question>"}]]'
             )
         else:
-            lines.append(f"- {name}({', '.join(props)}): {desc} -> [[TOOL:{name} {{{args_hint}}}]]")
-    lines.append(
-        "\nExamples (first token is [[TOOL:, no text before it):\n"
-        'User: What is the weather in Dublin?\n'
-        'Assistant: [[TOOL:get_weather {"location": "Dublin"}]]\n'
-        'User: What time is it in London?\n'
-        'Assistant: [[TOOL:get_current_time {"timezone": "Europe/London"}]]\n'
-        'User: Set a 2 minute timer for tea.\n'
-        'Assistant: [[TOOL:set_timer {"seconds": 120, "label": "tea"}]]\n'
-        'User: Ask the expert how many 350 mm lengths fit into 2.4 m.\n'
-        'Assistant: [[TOOL:ask_expert {"question": "How many 350 mm lengths fit into 2.4 m?"}]]'
-    )
-    return "\n".join(lines)
+            instant_lines.append(f"- {name}({', '.join(props)}): {desc} -> [[TOOL:{name} {{{args_hint}}}]]")
+
+    out = [
+        "\n\nTool rules:",
+        "When a request matches a tool below, start your VERY FIRST token with [[TOOL: and emit only that tag.",
+        "Instant tools (result comes right back before you answer; do not narrate the lookup):",
+        *instant_lines,
+    ]
+    if expert_line:
+        out.extend([
+            "Background tool (runs asynchronously; after emitting the tag you may briefly say it's with the expert and keep chatting normally):",
+            expert_line,
+        ])
+
+    examples: list[str] = ["\nExamples:"]
+    if "get_weather" in tool_names:
+        examples.append('User: What is the weather in Galway right now?\nAssistant: [[TOOL:get_weather {"location": "Galway"}]]')
+    if "get_current_time" in tool_names:
+        examples.append('User: What time is it in Tokyo?\nAssistant: [[TOOL:get_current_time {"timezone": "Asia/Tokyo"}]]')
+    if "set_timer" in tool_names:
+        examples.append('User: Set a 5 minute pasta timer.\nAssistant: [[TOOL:set_timer {"seconds": 300, "label": "pasta"}]]')
+    if "convert_units" in tool_names:
+        examples.append('User: Convert 10 miles to km.\nAssistant: [[TOOL:convert_units {"value": 10, "from_unit": "miles", "to_unit": "km"}]]')
+    if "calculate" in tool_names:
+        examples.append('User: What is 18% of 240?\nAssistant: [[TOOL:calculate {"expression": "240 * 0.18"}]]')
+    if "web_search" in tool_names:
+        examples.append('User: Search the web for the latest Linux kernel release.\nAssistant: [[TOOL:web_search {"query": "latest Linux kernel release"}]]')
+    if "ask_expert" in tool_names:
+        examples.append('User: Ask the expert how to write a retry decorator in Python.\nAssistant: [[TOOL:ask_expert {"question": "How do I write a retry decorator with backoff in Python?"}]]')
+    out.extend(examples)
+    return "\n".join(out)
 
 
 # ---------- Tool Registry + Executor ----------
@@ -628,9 +685,11 @@ class LiveToolRegistry:
 
     async def get_schemas(self, *, is_cf_guest: bool) -> list[dict[str, Any]]:
         allowed_tiers = {"public"} if is_cf_guest else {"public", "local", "privileged"}
+        has_searx = bool(os.environ.get("FAF_SEARXNG_URL", "").strip())
         out = [
             s for s in BUILTIN_TOOL_SCHEMAS
             if TOOL_TIERS.get((s.get("function") or {}).get("name", ""), "local") in allowed_tiers
+            and ((s.get("function") or {}).get("name") != "web_search" or has_searx)
         ]
         if "privileged" in allowed_tiers:
             await self.mcp.ensure_loaded()
@@ -703,13 +762,15 @@ class LiveToolRegistry:
                     )
                     w.raise_for_status()
                     cur = w.json().get("current") or {}
+                    wmo = cur.get("weather_code")
+                    cond = _WMO_WEATHER_CODES.get(int(wmo), "unknown") if isinstance(wmo, (int, float)) else "unknown"
                     return {
                         "location": f"{place.get('name')}, {place.get('country', '')}".strip(", "),
+                        "condition": cond,
                         "temp_c": cur.get("temperature_2m"),
                         "feels_like_c": cur.get("apparent_temperature"),
                         "humidity_pct": cur.get("relative_humidity_2m"),
                         "wind_kph": cur.get("wind_speed_10m"),
-                        "weather_code": cur.get("weather_code"),
                     }
             except Exception as exc:
                 return {"error": f"Weather lookup failed: {exc}"}
