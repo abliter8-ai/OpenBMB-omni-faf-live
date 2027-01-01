@@ -769,7 +769,9 @@ class LiveToolRegistry:
             expert_max_tokens = int(os.environ.get("FAF_EXPERT_MAX_TOKENS", "320") or "320")
             try:
                 async with httpx.AsyncClient(timeout=45.0) as client:
-                    r = await client.post(
+                    # Stream SSE so asyncio task cancellation closes the socket promptly and triggers backend cancel.
+                    async with client.stream(
+                        "POST",
                         f"{expert_url}/v1/chat/completions",
                         headers=headers,
                         json={
@@ -780,12 +782,30 @@ class LiveToolRegistry:
                             ],
                             "temperature": 0.2,
                             "max_tokens": expert_max_tokens,
+                            "stream": True,
                         },
-                    )
-                    r.raise_for_status()
-                    data = r.json()
-                    ans = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
-                    return {"ok": True, "model": data.get("model") or expert_model, "answer": ans[:1500]}
+                    ) as r:
+                        r.raise_for_status()
+                        parts: list[str] = []
+                        model_out = expert_model
+                        async for line in r.aiter_lines():
+                            if not line.startswith("data: "):
+                                continue
+                            payload = line[6:].strip()
+                            if payload == "[DONE]":
+                                break
+                            ev = json.loads(payload)
+                            if ev.get("model"):
+                                model_out = ev["model"]
+                            choices = ev.get("choices") or []
+                            if choices:
+                                txt = ((choices[0].get("delta") or {}).get("content") or "")
+                                if txt:
+                                    parts.append(txt)
+                        ans = "".join(parts).strip()
+                        return {"ok": True, "model": model_out, "answer": ans[:1500]}
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 return {"error": f"Expert query failed: {exc}"}
 

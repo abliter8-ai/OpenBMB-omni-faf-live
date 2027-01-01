@@ -228,6 +228,8 @@ def mount_faf_live(
     tool_registry = LiveToolRegistry(data_dir=voices_dir.parent.parent / "data", probe_fn=_probe_backend)
 
     duplex_engine: Any = None
+    # Single active voice owner per mounted DuplexEngine (prevents cross-client voice/reset interference).
+    voice_owner: dict[str, str | None] = {"session_id": None}
     if enable_duplex and Path(model_dir).is_dir():
         try:
             from sidecar.duplex_engine import MiniCPMODuplexEngine
@@ -552,9 +554,12 @@ def mount_faf_live(
                     return expert_mgr.format_spoken_prompt(job), job
             return None, None
 
+        def _owns_voice() -> bool:
+            return voice_owner["session_id"] == expert_mgr.session_id
+
         async def _emit_expert_result(job: ExpertJob, *, spoken: bool) -> None:
             print(
-                f"[expert.deliver] id={job.call_id} spoken={spoken} status={job.status} "
+                f"[expert.dequeue] id={job.call_id} spoken={spoken} status={job.status} "
                 f"gen={job.session_gen} turn={job.turn_id} timings={json.dumps(job.timings_dict())}",
                 flush=True,
             )
@@ -642,6 +647,8 @@ def mount_faf_live(
             await send_json(st)
             return st
 
+        active_expert_speech: ExpertJob | None = None
+
         async def run_duplex_step(
             pcm_chunk_bytes: bytes,
             jpeg_bytes: bytes | None,
@@ -649,12 +656,13 @@ def mount_faf_live(
             expert_delivery: ExpertJob | None = None,
         ) -> None:
             import numpy as np
-            nonlocal turn_id, last_step_end_mono, server_playback_end_mono, audio_rate_t0, audio_rate_bytes
+            nonlocal turn_id, last_step_end_mono, server_playback_end_mono, audio_rate_t0, audio_rate_bytes, active_expert_speech
 
             step_start_mono = time.monotonic()
             gap_ms = round((step_start_mono - last_step_end_mono) * 1000.0, 1) if last_step_end_mono is not None else 0.0
             try:
                 if expert_delivery is not None:
+                    active_expert_speech = expert_delivery
                     # Emit the correlated tool.result exactly once as this safe-pause step starts.
                     await _emit_expert_result(expert_delivery, spoken=True)
                 if text_override:
@@ -721,6 +729,14 @@ def mount_faf_live(
                         await send_json({"type": "transcript.delta", "role": "assistant", "text": display_chunk + " ", "reasoning": False})
                     # Suppress audio + avatar frames while a tool tag is being emitted so JSON is never spoken aloud
                     if res["pcm24_bytes"] and not suppressing_tag and not calls:
+                        if active_expert_speech is not None:
+                            expert_mgr.mark_first_audio(active_expert_speech)
+                            print(
+                                f"[expert.first_audio] id={active_expert_speech.call_id} "
+                                f"timings={json.dumps(active_expert_speech.timings_dict())}",
+                                flush=True,
+                            )
+                            active_expert_speech = None
                         server_playback_end_mono = max(server_playback_end_mono, time.monotonic()) + (len(res["pcm24_bytes"]) / 48000.0)
                         await send_json({
                             "type": "audio.pcm24",
@@ -1027,9 +1043,20 @@ def mount_faf_live(
                 elif mtype == "audio.diag":
                     print(f"[audio.diag] {json.dumps(msg)[:360]}", flush=True)
                 elif mtype == "session.start":
+                    if duplex_engine and duplex_engine.ready:
+                        cur_owner = voice_owner["session_id"]
+                        if cur_owner is not None and cur_owner != expert_mgr.session_id:
+                            await send_json({
+                                "type": "error",
+                                "code": "voice_busy",
+                                "message": "Another live caller currently owns the voice engine.",
+                            })
+                            continue
+                        voice_owner["session_id"] = expert_mgr.session_id
                     expert_mgr.invalidate_generation(reason="session_reset")
                     typed_queue.clear()
                     sync_tool_queue.clear()
+                    active_expert_speech = None
                     turn_id = 0
                     quiet_chunks = 0
                     last_user_speech_mono = 0.0
@@ -1091,14 +1118,20 @@ def mount_faf_live(
                         client_output_muted = bool(msg["output_muted"])
                     await _maybe_drain_expert_without_mic()
                 elif mtype == "voice.select":
+                    if duplex_engine and duplex_engine.ready and voice_owner["session_id"] not in (None, expert_mgr.session_id):
+                        await send_json({"type": "error", "code": "voice_busy", "message": "Cannot change voice owned by another caller."})
+                        continue
                     vid = str(msg.get("voice_id", ""))
                     vp = _resolve_voice_file(vid)
                     if vp:
                         active_voice = vid
-                        if duplex_engine and duplex_engine.ready:
+                        if duplex_engine and duplex_engine.ready and _owns_voice():
                             await asyncio.to_thread(duplex_engine.select_voice, vp)
                         await send_json({"type": "voice.selected", "voice_id": active_voice})
                 elif mtype == "avatar.select":
+                    if duplex_engine and duplex_engine.ready and voice_owner["session_id"] not in (None, expert_mgr.session_id):
+                        await send_json({"type": "error", "code": "voice_busy", "message": "Cannot change avatar owned by another caller."})
+                        continue
                     aid = str(msg.get("avatar_id", "off"))
                     if aid in ("off", "bob-robot", "bob-f", "bob-m"):
                         active_avatar = aid
@@ -1166,12 +1199,15 @@ def mount_faf_live(
                     await send_json({"type": "transcript.done", "role": "user", "text": text})
                     active_task = asyncio.create_task(run_chat_turn(text, has_frame))
                 elif mtype == "barge_in":
+                    if duplex_active and duplex_engine and not _owns_voice():
+                        continue
                     # Normal interruption leaves valid in-flight expert work alive; just reset speech/playback gate.
                     tag_filter.reset()
+                    active_expert_speech = None
                     server_playback_end_mono = 0.0
                     client_playing = False
                     turn_id += 1
-                    if duplex_active and duplex_engine:
+                    if duplex_active and duplex_engine and _owns_voice():
                         duplex_engine.barge_in()
                     if active_task and not active_task.done():
                         active_task.cancel()
@@ -1179,14 +1215,16 @@ def mount_faf_live(
                         await send_json({"type": "state", "state": "listening", "reason": "barge_in"})
                 elif mtype == "session.stop":
                     tag_filter.reset()
+                    active_expert_speech = None
                     expert_mgr.invalidate_generation(reason="session_stop")
                     typed_queue.clear()
                     sync_tool_queue.clear()
                     server_playback_end_mono = 0.0
                     client_playing = False
-                    if duplex_active and duplex_engine:
+                    if duplex_active and duplex_engine and _owns_voice():
                         duplex_active = False
                         pcm_buf.clear()
+                        voice_owner["session_id"] = None
                         await asyncio.to_thread(duplex_engine.stop_session)
                     if active_task and not active_task.done():
                         active_task.cancel()
@@ -1196,7 +1234,9 @@ def mount_faf_live(
         except (WebSocketDisconnect, RuntimeError):
             ws_closed = True
             await expert_mgr.aclose()
-            if duplex_active and duplex_engine:
+            if duplex_active and duplex_engine and _owns_voice():
+                duplex_active = False
+                voice_owner["session_id"] = None
                 await asyncio.to_thread(duplex_engine.stop_session)
             if active_task and not active_task.done():
                 active_task.cancel()
@@ -1204,5 +1244,10 @@ def mount_faf_live(
         finally:
             ws_closed = True
             await expert_mgr.aclose()
+            if _owns_voice():
+                voice_owner["session_id"] = None
+                if duplex_active and duplex_engine:
+                    duplex_active = False
+                    await asyncio.to_thread(duplex_engine.stop_session)
 
     app.include_router(router)
