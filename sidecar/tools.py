@@ -483,10 +483,12 @@ class StreamingToolTagFilter:
     def __init__(self) -> None:
         self._buf = ""
         self._active_open: str | None = None
+        self._trim_extra_close_bracket = False
 
     def reset(self) -> None:
         self._buf = ""
         self._active_open = None
+        self._trim_extra_close_bracket = False
 
     @property
     def in_tag(self) -> bool:
@@ -495,6 +497,12 @@ class StreamingToolTagFilter:
     def feed(self, chunk: str) -> tuple[str, list[tuple[str, dict[str, Any]]], bool]:
         if chunk:
             self._buf += chunk
+        if self._trim_extra_close_bracket and self._buf:
+            stripped = self._buf.lstrip("]")
+            if stripped != self._buf:
+                self._buf = stripped
+            if self._buf:
+                self._trim_extra_close_bracket = False
         visible_parts: list[str] = []
         calls: list[tuple[str, dict[str, Any]]] = []
         suppressing = self._active_open is not None
@@ -513,6 +521,9 @@ class StreamingToolTagFilter:
                     break
                 full_tag = self._buf[: end_idx + len(close_tok)]
                 self._buf = self._buf[end_idx + len(close_tok) :]
+                if close_tok == "]]":
+                    self._buf = self._buf.lstrip("]")
+                    self._trim_extra_close_bracket = not self._buf
                 self._active_open = None
                 suppressing = True
                 _, parsed = extract_duplex_tool_calls(full_tag)
@@ -571,15 +582,26 @@ def build_duplex_tools_prompt(schemas: list[dict[str, Any]]) -> str:
     if not schemas:
         return ""
     lines = [
-        "\n\nAvailable live tools (ONLY invoke when genuinely needed; emit the exact tag once, then wait for the result):"
+        "\n\nAvailable live tools (emit the exact tag ONCE; do not narrate JSON)."
     ]
     for s in schemas:
         fn = s.get("function") or {}
         name = fn.get("name", "")
-        desc = (fn.get("description") or "").split(".")[0]
+        desc = (fn.get("description") or "").strip()
+        if name != "ask_expert":
+            desc = desc.split(".")[0]
         props = list(((fn.get("parameters") or {}).get("properties") or {}).keys())
         args_hint = ", ".join(f'"{p}": ...' for p in props)
-        lines.append(f"- {name}({', '.join(props)}): {desc} -> [[TOOL:{name} {{{args_hint}}}]]")
+        if name == "ask_expert":
+            lines.append(
+                '- ask_expert(question, context): Async local expert call. Always invoke when the user says '
+                '"ask the expert", or asks multi-step arithmetic, cutting/rail calculations, unit conversions, '
+                'engineering specs, code, or debugging — do not guess those answers yourself. Briefly say '
+                '"I will check that with the expert." and keep talking normally; the answer arrives automatically '
+                'later. Example: [[TOOL:ask_expert {"question": "How many 350 mm lengths fit in a 2.4 m rail?"}]]'
+            )
+        else:
+            lines.append(f"- {name}({', '.join(props)}): {desc} -> [[TOOL:{name} {{{args_hint}}}]]")
     return "\n".join(lines)
 
 
