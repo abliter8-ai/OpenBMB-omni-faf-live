@@ -694,7 +694,11 @@ class MiniCPMODuplexEngine:
             if not self._loaded:
                 raise RuntimeError("Duplex engine not loaded")
             ref_path = self._trim_voice_ref(voice_wav_path) if (voice_wav_path and voice_wav_path.exists()) else None
-            ref_audio_np = self._load_ref_pcm16k(ref_path) if ref_path else None
+            # Only inject the voice reference clip into the LLM prompt when explicitly opted in;
+            # passing prompt_wav_path alone keeps Token2Wav voice cloning active without making
+            # MiniCPM-o recite the reference clip's opening words or switch into its language.
+            prime_ref = os.environ.get("FAF_PRIME_LLM_REF_AUDIO", "0") == "1"
+            ref_audio_np = self._load_ref_pcm16k(ref_path) if (ref_path and prime_ref) else None
             self._active_ref_wav = ref_path
             self._duplex.clear_session_stop()
             self._duplex.clear_break_event()
