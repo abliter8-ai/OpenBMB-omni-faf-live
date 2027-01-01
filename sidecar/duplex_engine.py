@@ -767,7 +767,8 @@ class MiniCPMODuplexEngine:
             tot_ms = (time.perf_counter() - t0) * 1000.0
 
             is_listen = bool(gen.get("is_listen", True))
-            text = (gen.get("text") or "").strip()
+            raw_text = gen.get("text") or ""
+            text = raw_text.strip()
             pcm24_bytes: bytes | None = None
             aw = gen.get("audio_waveform")
             if not is_listen and aw is not None and len(aw) > 0:
@@ -777,17 +778,26 @@ class MiniCPMODuplexEngine:
             return {
                 "is_listen": is_listen,
                 "text": text,
+                "raw_text": raw_text,
                 "pcm24_bytes": pcm24_bytes,
                 "end_of_turn": bool(gen.get("end_of_turn", False)),
                 "p_speak": gen.get("p_speak"),
                 "ls_decision": gen.get("ls_decision"),
                 "pos": self._runner.pos if self._runner else 0,
                 "timings": {
+                    "vis_proc_ms": round(pre.get("cost_vision_process", 0.0) * 1000.0, 1),
                     "vision_ms": round(pre.get("cost_vision_embed", 0.0) * 1000.0, 1),
+                    "aud_proc_ms": round(pre.get("cost_audio_process", 0.0) * 1000.0, 1),
                     "audio_ms": round(pre.get("cost_audio_embed", 0.0) * 1000.0, 1),
                     "faf_prefill_ms": round((pre.get("cost_vision_feed", 0.0) + pre.get("cost_audio_feed", 0.0)) * 1000.0, 1),
+                    "pre_all_ms": round(pre.get("cost_all", 0.0) * 1000.0, 1),
+                    "llm_ms": round(gen.get("cost_llm", 0.0) * 1000.0, 1),
+                    "tts_prep_ms": round(gen.get("cost_tts_prep", 0.0) * 1000.0, 1),
                     "tts_ms": round(gen.get("cost_tts", 0.0) * 1000.0, 1),
                     "t2w_ms": round(gen.get("cost_token2wav", 0.0) * 1000.0, 1),
+                    "gen_all_ms": round(gen.get("cost_all", 0.0) * 1000.0, 1),
+                    "n_tokens": int(gen.get("n_tokens", 0) or 0),
+                    "n_tts_tokens": int(gen.get("n_tts_tokens", 0) or 0),
                     "total_ms": round(tot_ms, 1),
                 },
             }

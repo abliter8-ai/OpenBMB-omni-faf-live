@@ -762,8 +762,11 @@ def mount_faf_live(
                 print(
                     f"[duplex] {'LISTEN' if res['is_listen'] else 'SPEAK '} "
                     f"gap={gap_ms}ms p={p_spk_s} in_rms={in_rms:.4f} in_pk={in_peak} zcr={in_zcr:.3f} chks/s={chunks_s} "
-                    f"vis={tim.get('vision_ms')}ms aud={tim.get('audio_ms')}ms faf={tim.get('faf_prefill_ms')}ms "
-                    f"tts={tim.get('tts_ms')}ms t2w={tim.get('t2w_ms')}ms tot={tim.get('total_ms')}ms "
+                    f"vproc={tim.get('vis_proc_ms')}ms vis={tim.get('vision_ms')}ms "
+                    f"aproc={tim.get('aud_proc_ms')}ms aud={tim.get('audio_ms')}ms faf={tim.get('faf_prefill_ms')}ms "
+                    f"llm={tim.get('llm_ms')}ms({tim.get('n_tokens', 0)}t) "
+                    f"ttsp={tim.get('tts_prep_ms')}ms tts={tim.get('tts_ms')}ms({tim.get('n_tts_tokens', 0)}t) "
+                    f"t2w={tim.get('t2w_ms')}ms tot={tim.get('total_ms')}ms "
                     f"pcm24={len(res['pcm24_bytes']) if res['pcm24_bytes'] else 0} text={res['text']!r}",
                     flush=True,
                 )
@@ -772,7 +775,7 @@ def mount_faf_live(
                     turn_tools_fired.clear()
                     await send_json({"type": "state", "state": "listening"})
                 else:
-                    raw_chunk = res["text"] or ""
+                    raw_chunk = res["raw_text"] if "raw_text" in res else (res["text"] or "")
                     display_chunk, calls, suppressing_tag = tag_filter.feed(raw_chunk) if raw_chunk else ("", [], tag_filter.in_tag)
                     if suppressing_tag and not display_chunk:
                         await send_json({"type": "state", "state": "tool_call"})
