@@ -150,6 +150,7 @@ class ExpertJob:
     dequeued_at: float | None = None
     first_matching_audio_at: float | None = None
     playback_verified: bool = False
+    has_started_execution: bool = False
     cancelled: bool = False
     cancel_reason: str = ""
     status: str = "queued"  # queued | running | completed | failed | timeout | cancelled | busy | duplicate
@@ -403,6 +404,7 @@ class AsyncExpertSessionManager:
                     await asyncio.sleep(self.test_delay_s)
                 return await self._execute_fn(job)
 
+            job.has_started_execution = True
             raw_res = await asyncio.wait_for(_invoke(), timeout=remaining)
             job.finished_at = time.monotonic()
             if job.cancelled or not lease.is_active or job.session_gen != self.session_gen or self._closed:
@@ -496,8 +498,11 @@ class AsyncExpertSessionManager:
         job.status = "cancelled"
         if self._pending_dedup.get(job.dedup_key) == job.call_id:
             self._pending_dedup.pop(job.dedup_key, None)
-        # Release lease synchronously so cancellation before _run_job starts never strands a slot.
-        self._release_job_lease(job)
+        # Release queued or never-started reservations synchronously so pre-start cancel
+        # never strands a slot; for an executing job, let _run_job's finally release only
+        # after the underlying request/stream cleanup has finished closing.
+        if not job.has_started_execution:
+            self._release_job_lease(job)
         if job.task and not job.task.done():
             job.task.cancel()
         return True
@@ -515,7 +520,8 @@ class AsyncExpertSessionManager:
                 if job.status in ("queued", "running"):
                     job.status = "cancelled"
                     cancelled_n += 1
-                self._release_job_lease(job)
+                if not job.has_started_execution:
+                    self._release_job_lease(job)
                 if job.task and not job.task.done():
                     job.task.cancel()
         self._pending_dedup.clear()

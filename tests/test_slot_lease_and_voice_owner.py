@@ -280,11 +280,69 @@ async def test_single_voice_owner_isolation() -> None:
             de_mod.MiniCPMODuplexEngine = orig_cls
 
 
+async def test_no_early_promotion_until_cleanup_closes() -> None:
+    for mode in ("cancel_call", "session_reset", "disconnect", "timeout"):
+        lim = HostExpertLimiter(max_active=1, max_queued=1)
+        started, cleaning, allow_exit, second = [asyncio.Event() for _ in range(4)]
+        trace: list[str] = []
+
+        async def execute(job: ExpertJob) -> dict[str, Any]:
+            trace.append("enter " + job.question)
+            if job.question == "A":
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    trace.append("cleaning A")
+                    cleaning.set()
+                    await allow_exit.wait()
+                    trace.append("closed A")
+            else:
+                second.set()
+                return {"answer": "ok"}
+
+        tout = 0.08 if mode == "timeout" else 5.0
+        m1 = AsyncExpertSessionManager(limiter=lim, execute_fn=execute, test_delay_s=0, timeout_s=tout)
+        m2 = AsyncExpertSessionManager(limiter=lim, execute_fn=execute, test_delay_s=0, timeout_s=5.0)
+        a = m1.submit(question="A")
+        await asyncio.wait_for(started.wait(), 1)
+        b = m2.submit(question="B")
+        await asyncio.sleep(0)
+        close_task = None
+        if mode == "cancel_call":
+            assert m1.cancel_call(a.call_id) is True
+        elif mode == "session_reset":
+            assert m1.invalidate_generation(reason="session_reset") == 1
+        elif mode == "disconnect":
+            close_task = asyncio.create_task(m1.aclose())
+        try:
+            await asyncio.wait_for(cleaning.wait(), 1)
+            # B MUST NOT enter while A is still unwinding/closing its stream.
+            assert not second.is_set(), f"{mode}: B entered before A closed: {trace}"
+            try:
+                await asyncio.wait_for(second.wait(), 0.08)
+            except asyncio.TimeoutError:
+                pass
+            assert not second.is_set(), f"{mode}: B entered during A cleanup: {trace}"
+        finally:
+            allow_exit.set()
+        tasks = [t for t in (a.task, b.task, close_task) if t is not None]
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 2)
+        assert trace.index("closed A") < trace.index("enter B"), (mode, trace)
+        assert (lim.active_count, lim.queued_count) == (0, 0), (mode, lim.active_count, lim.queued_count)
+        assert b.status == "completed", (mode, b.status)
+        assert m2.pop_next_delivery() is b and m2.pop_next_delivery() is None
+        await m1.aclose()
+        await m2.aclose()
+
+
 async def main() -> None:
     await test_cancel_before_task_startup()
     print("PASS: test_cancel_before_task_startup")
     await test_cancel_queued_and_mid_flight_and_promotion_race()
     print("PASS: test_cancel_queued_and_mid_flight_and_promotion_race")
+    await test_no_early_promotion_until_cleanup_closes()
+    print("PASS: test_no_early_promotion_until_cleanup_closes")
     await test_double_release_never_allows_two_concurrent()
     print("PASS: test_double_release_never_allows_two_concurrent")
     await test_cancellation_stress()
