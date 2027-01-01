@@ -594,12 +594,11 @@ def build_duplex_tools_prompt(schemas: list[dict[str, Any]]) -> str:
         args_hint = ", ".join(f'"{p}": ...' for p in props)
         if name == "ask_expert":
             lines.append(
-                '- ask_expert(question, context): Async local expert call. Always invoke when the user says '
+                '- ask_expert(question, context): Async local expert call. Whenever the user says '
                 '"ask the expert", or asks multi-step arithmetic, cutting/rail calculations, unit conversions, '
-                'engineering specs, code, or debugging — never guess those answers yourself. IMMEDIATELY output '
-                'the tag FIRST before speaking, then briefly say "I will check that with the expert." and keep '
-                'talking normally; the answer arrives automatically later. Example: '
-                '[[TOOL:ask_expert {"question": "How many 350 mm lengths fit in a 2.4 m rail?"}]] I will check that with the expert.'
+                'engineering specs, code, or debugging, your entire first output MUST begin verbatim with '
+                '[[TOOL:ask_expert {"question": "<the user question>"}]] and nothing before it. Do not solve '
+                'those calculations yourself; keep talking normally and the answer arrives automatically later.'
             )
         else:
             lines.append(f"- {name}({', '.join(props)}): {desc} -> [[TOOL:{name} {{{args_hint}}}]]")
