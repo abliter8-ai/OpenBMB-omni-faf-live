@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css?v=7">
+  <link rel="stylesheet" href="/static/styles.css?v=8">
   <script type="importmap">
     {
       "imports": {
@@ -48,6 +48,7 @@
           </svg>
         </span>
         <span class="brand">faf live</span>
+        <span class="host-badge" id="hostProfileBadge" hidden></span>
         <button class="status-chip" id="statusPill" type="button" title="Model & session status">
           <span class="status-dot" id="liveDot"></span>
           <span class="status-text" id="statusText">Standby</span>
@@ -119,6 +120,11 @@
       <!-- Floating live captions & subtle tool/timer chips -->
       <div class="floating-caption" id="floatingCaption" hidden></div>
       <div class="toast-stack">
+        <div class="expert-toast" id="expertToast" hidden>
+          <span class="expert-dot"></span>
+          <span id="expertToastText">Expert working…</span>
+          <button class="expert-cancel-btn" id="expertCancelBtn" type="button" title="Cancel expert call">×</button>
+        </div>
         <div class="tool-toast" id="toolToast" hidden></div>
         <div class="timer-toast" id="timerToast" hidden></div>
       </div>
@@ -297,6 +303,6 @@
   </aside>
 
   <canvas id="captureCanvas" hidden></canvas>
-  <script src="/static/app.js?v=22"></script>
+  <script src="/static/app.js?v=23"></script>
 </body>
 </html>

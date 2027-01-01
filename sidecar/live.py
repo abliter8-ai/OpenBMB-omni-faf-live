@@ -19,6 +19,7 @@ import os
 import re
 import time
 import urllib.parse
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -201,12 +202,18 @@ def mount_faf_live(
 ) -> None:
     faf_url = (faf_server_url or os.environ.get("FAF_SERVER_URL", "http://127.0.0.1:8735")).rstrip("/")
     faf_omni_url = os.environ.get("FAF_OMNI_URL", "http://127.0.0.1:8736").rstrip("/")
+    host_label = os.environ.get("FAF_HOST_LABEL", "").strip() or os.uname().nodename
+    assistant_profile = os.environ.get("FAF_ASSISTANT_PROFILE", "").strip() or "default"
+    expert_model_id = os.environ.get("FAF_EXPERT_MODEL", "").strip() or "default"
+    speech_rms_thresh = float(os.environ.get("FAF_USER_SPEECH_RMS", "0.025") or "0.025")
+    quiet_chunks_needed = max(1, int(os.environ.get("FAF_EXPERT_QUIET_CHUNKS", "1") or "1"))
     enable_duplex = os.environ.get("FAF_ENABLE_DUPLEX", "0") == "1"
     model_dir = os.environ.get("MINICPMO_MODEL_DIR", "/models/MiniCPM-o-5_5")
     custom_voices_dir = voices_dir.parent / "custom"
     custom_voices_dir.mkdir(parents=True, exist_ok=True)
     router = APIRouter()
 
+    from sidecar.async_expert import AsyncExpertSessionManager, ExpertJob
     from sidecar.tools import (
         LiveToolRegistry,
         StreamingToolTagFilter,
@@ -353,6 +360,11 @@ def mount_faf_live(
             st["mode"] = "realtime"
         st.update({
             "app": "faf live",
+            "host_label": host_label,
+            "assistant_profile": assistant_profile,
+            "expert_model": os.environ.get("FAF_EXPERT_MODEL", expert_model_id).strip() or expert_model_id,
+            "expert_url": os.environ.get("FAF_EXPERT_URL", "").strip() or None,
+            "async_ask_expert": True,
             "token2wav_backend": "cosyvoice2-10step" if duplex_live else vocoder_backend_name,
             "token2wav_live": duplex_live or (vocoder_backend_name != "mock"),
             "duplex_gpu_gb": duplex_engine.gpu_gb if duplex_live else 0.0,
@@ -433,7 +445,18 @@ def mount_faf_live(
         duplex_active = False
         duplex_starting = False
         duplex_step_task: asyncio.Task[Any] | None = None
-        pending_text_override: str | None = None
+        # Separate ordered queues: typed input ALWAYS stays ahead of tool/expert answers.
+        typed_queue: deque[str] = deque()
+        sync_tool_queue: deque[str] = deque()
+        turn_id = 0
+        last_step_end_mono: float | None = None
+        last_user_speech_mono: float = 0.0
+        quiet_chunks = 0
+        server_playback_end_mono: float = 0.0
+        client_playing = False
+        client_paused = False
+        client_mic_muted = False
+        client_output_muted = False
         tag_filter = StreamingToolTagFilter()
         turn_tools_fired: set[str] = set()
         ws_closed = False
@@ -450,6 +473,143 @@ def mount_faf_live(
             except (WebSocketDisconnect, RuntimeError):
                 ws_closed = True
 
+        async def _execute_expert_job(job: ExpertJob) -> dict[str, Any]:
+            # Pure text-only contract: never forward raw media frames to the expert.
+            return await tool_registry.execute(
+                "ask_expert",
+                {"question": job.question, "context": job.context},
+                faf_url=faf_url,
+                is_cf_guest=job.is_cf_guest,
+                latest_frame_jpeg=None,
+            )
+
+        async def _on_expert_event(evt: dict[str, Any]) -> None:
+            if not ws_closed:
+                await send_json(evt)
+                # Drain silent observer deliveries right away without waiting for audio.
+                if duflex.get("role") == "observer":
+                    await _deliver_observer_expert_results()
+
+        expert_mgr = AsyncExpertSessionManager(
+            execute_fn=_execute_expert_job,
+            on_event=_on_expert_event,
+        )
+        expert_mgr.profile = os.environ.get("FAF_ASSISTANT_PROFILE", assistant_profile).strip() or assistant_profile
+
+        async def _deliver_observer_expert_results() -> None:
+            while expert_mgr.has_ready_delivery():
+                job = expert_mgr.pop_next_delivery()
+                if job is None:
+                    break
+                print(
+                    f"[expert.deliver] id={job.call_id} mode=observer status={job.status} "
+                    f"gen={job.session_gen} turn={job.turn_id} timings={json.dumps(job.timings_dict())}",
+                    flush=True,
+                )
+                await send_json({
+                    "type": "tool.result",
+                    "id": job.call_id,
+                    "name": "ask_expert",
+                    "result": job.result,
+                    "silent": True,
+                    "spoken": False,
+                    "timings": job.timings_dict(),
+                    "profile": job.profile,
+                    "turn_id": job.turn_id,
+                    "session_gen": job.session_gen,
+                })
+
+        def _playback_is_idle(now_mono: float) -> bool:
+            return (not client_playing) and (now_mono >= server_playback_end_mono)
+
+        def _user_is_quiet(now_mono: float, chunk_rms: float) -> bool:
+            if chunk_rms >= speech_rms_thresh:
+                return False
+            return quiet_chunks >= quiet_chunks_needed and (now_mono - last_user_speech_mono) >= 0.4
+
+        def _pick_text_override(now_mono: float, chunk_rms: float) -> tuple[str | None, ExpertJob | None]:
+            """Priority: (1) typed user text, (2) sync local tool result, (3) async expert answer at safe pause."""
+            if typed_queue:
+                return typed_queue.popleft(), None
+            if sync_tool_queue:
+                return sync_tool_queue.popleft(), None
+            if (
+                not client_paused
+                and not client_output_muted
+                and duflex.get("role") != "observer"
+                and not tag_filter.in_tag
+                and _playback_is_idle(now_mono)
+                and _user_is_quiet(now_mono, chunk_rms)
+                and expert_mgr.has_ready_delivery()
+            ):
+                job = expert_mgr.pop_next_delivery()
+                if job is not None:
+                    return expert_mgr.format_spoken_prompt(job), job
+            return None, None
+
+        async def _emit_expert_result(job: ExpertJob, *, spoken: bool) -> None:
+            print(
+                f"[expert.deliver] id={job.call_id} spoken={spoken} status={job.status} "
+                f"gen={job.session_gen} turn={job.turn_id} timings={json.dumps(job.timings_dict())}",
+                flush=True,
+            )
+            await send_json({
+                "type": "tool.result",
+                "id": job.call_id,
+                "name": "ask_expert",
+                "result": job.result,
+                "silent": not spoken,
+                "spoken": spoken,
+                "timings": job.timings_dict(),
+                "profile": job.profile,
+                "turn_id": job.turn_id,
+                "session_gen": job.session_gen,
+            })
+
+        async def _maybe_drain_expert_without_mic() -> None:
+            """If mic is muted/idle and a safe pause holds, deliver pending expert answer with a silent 1s frame."""
+            nonlocal duplex_step_task
+            if ws_closed or not duplex_active or not duplex_engine or client_paused:
+                return
+            if duflex.get("role") == "observer":
+                await _deliver_observer_expert_results()
+                return
+            if client_output_muted and expert_mgr.has_ready_delivery():
+                while expert_mgr.has_ready_delivery():
+                    j = expert_mgr.pop_next_delivery()
+                    if j is not None:
+                        await _emit_expert_result(j, spoken=False)
+                return
+            if duplex_step_task is not None and not duplex_step_task.done():
+                return
+            if len(pcm_buf) >= 32000:
+                chunk = bytes(pcm_buf[:32000])
+                del pcm_buf[:32000]
+                _launch_duplex_step(chunk, is_real_mic=True)
+                return
+            if typed_queue:
+                _launch_duplex_step(bytes(32000), is_real_mic=False)
+                return
+            if client_mic_muted and expert_mgr.has_ready_delivery() and _playback_is_idle(time.monotonic()) and not tag_filter.in_tag:
+                _launch_duplex_step(bytes(32000), is_real_mic=False)
+
+        def _launch_duplex_step(pcm_chunk_bytes: bytes, *, is_real_mic: bool) -> None:
+            import numpy as np
+            nonlocal duplex_step_task, last_user_speech_mono, quiet_chunks
+            i16 = np.frombuffer(pcm_chunk_bytes, dtype=np.int16)
+            f32 = i16.astype(np.float32) / 32768.0
+            chunk_rms = float(np.sqrt(np.mean(f32 * f32))) if f32.size else 0.0
+            now_mono = time.monotonic()
+            if is_real_mic:
+                if chunk_rms >= speech_rms_thresh:
+                    last_user_speech_mono = now_mono
+                    quiet_chunks = 0
+                else:
+                    quiet_chunks += 1
+            jpeg = latest_frame_jpeg if (latest_frame_ts and (time.time() - latest_frame_ts) < 2.5) else None
+            txt_ov, expert_job = _pick_text_override(now_mono, chunk_rms if is_real_mic else 0.0)
+            duplex_step_task = asyncio.create_task(run_duplex_step(pcm_chunk_bytes, jpeg, txt_ov, expert_job))
+
         async def emit_status() -> dict[str, Any]:
             st = await _probe_backend(faf_url)
             duplex_live = bool(duplex_engine and duplex_engine.ready)
@@ -462,6 +622,11 @@ def mount_faf_live(
                 st["mode"] = "realtime"
             st.update({
                 "type": "status",
+                "host_label": host_label,
+                "assistant_profile": expert_mgr.profile,
+                "expert_model": os.environ.get("FAF_EXPERT_MODEL", expert_model_id).strip() or expert_model_id,
+                "async_ask_expert": True,
+                "expert": expert_mgr.pending_summary(),
                 "voice_id": active_voice,
                 "avatar_id": active_avatar,
                 "avatar_live": bool(avatar_engine and avatar_engine.ready),
@@ -472,11 +637,21 @@ def mount_faf_live(
             await send_json(st)
             return st
 
-        async def run_duplex_step(pcm_chunk_bytes: bytes, jpeg_bytes: bytes | None, text_override: str | None) -> None:
+        async def run_duplex_step(
+            pcm_chunk_bytes: bytes,
+            jpeg_bytes: bytes | None,
+            text_override: str | None,
+            expert_delivery: ExpertJob | None = None,
+        ) -> None:
             import numpy as np
-            nonlocal pending_text_override
+            nonlocal turn_id, last_step_end_mono, server_playback_end_mono, audio_rate_t0, audio_rate_bytes
 
+            step_start_mono = time.monotonic()
+            gap_ms = round((step_start_mono - last_step_end_mono) * 1000.0, 1) if last_step_end_mono is not None else 0.0
             try:
+                if expert_delivery is not None:
+                    # Emit the correlated tool.result exactly once as this safe-pause step starts.
+                    await _emit_expert_result(expert_delivery, spoken=True)
                 if text_override:
                     await send_json({"type": "state", "state": "thinking"})
                 i16 = np.frombuffer(pcm_chunk_bytes, dtype=np.int16)
@@ -485,7 +660,6 @@ def mount_faf_live(
                 in_peak = int(np.max(np.abs(i16))) if i16.size else 0
                 in_zcr = float(np.mean(np.abs(np.diff(np.sign(f32))) > 0)) if f32.size > 1 else 0.0
                 chunks_s = None
-                nonlocal audio_rate_t0, audio_rate_bytes
                 if audio_rate_t0 is not None:
                     dt_a = time.monotonic() - audio_rate_t0
                     if dt_a > 0.2:
@@ -521,7 +695,7 @@ def mount_faf_live(
                 p_spk_s = f"{p_spk:.2f}" if isinstance(p_spk, (int, float)) else "-"
                 print(
                     f"[duplex] {'LISTEN' if res['is_listen'] else 'SPEAK '} "
-                    f"p={p_spk_s} in_rms={in_rms:.4f} in_pk={in_peak} zcr={in_zcr:.3f} chks/s={chunks_s} "
+                    f"gap={gap_ms}ms p={p_spk_s} in_rms={in_rms:.4f} in_pk={in_peak} zcr={in_zcr:.3f} chks/s={chunks_s} "
                     f"vis={tim.get('vision_ms')}ms aud={tim.get('audio_ms')}ms faf={tim.get('faf_prefill_ms')}ms "
                     f"tts={tim.get('tts_ms')}ms t2w={tim.get('t2w_ms')}ms tot={tim.get('total_ms')}ms "
                     f"pcm24={len(res['pcm24_bytes']) if res['pcm24_bytes'] else 0} text={res['text']!r}",
@@ -542,6 +716,7 @@ def mount_faf_live(
                         await send_json({"type": "transcript.delta", "role": "assistant", "text": display_chunk + " ", "reasoning": False})
                     # Suppress audio + avatar frames while a tool tag is being emitted so JSON is never spoken aloud
                     if res["pcm24_bytes"] and not suppressing_tag and not calls:
+                        server_playback_end_mono = max(server_playback_end_mono, time.monotonic()) + (len(res["pcm24_bytes"]) / 48000.0)
                         await send_json({
                             "type": "audio.pcm24",
                             "sr": 24000,
@@ -569,7 +744,7 @@ def mount_faf_live(
                                         print(f"[avatar] frame gen error: {ae}", flush=True)
                             asyncio.create_task(_stream_avatar(res["pcm24_bytes"], active_avatar))
 
-                    # Live duplex tool-call interceptor: execute completed [[TOOL:name {...}]] / <tool_call> tags
+                    # Live duplex tool-call interceptor: ask_expert runs asynchronously; other fast tools run inline.
                     if duflex.get("tools_enabled", True) and calls:
                         for idx, (tname, targs) in enumerate(calls):
                             sig = f"{tname}:{json.dumps(targs, sort_keys=True)}"
@@ -577,6 +752,65 @@ def mount_faf_live(
                                 continue
                             turn_tools_fired.add(sig)
                             cid = f"duplex_{int(time.time() * 1000)}_{idx}"
+                            if tname == "ask_expert":
+                                if not tool_registry.is_allowed("ask_expert", is_cf_guest=is_cf_guest):
+                                    await send_json({
+                                        "type": "tool.call", "id": cid, "name": tname, "arguments": targs,
+                                        "silent": duflex.get("role") == "observer", "async": True,
+                                    })
+                                    await send_json({
+                                        "type": "tool.result", "id": cid, "name": tname,
+                                        "result": {"error": "Tool 'ask_expert' is disabled on guest preview sessions"},
+                                    })
+                                    continue
+                                job = expert_mgr.submit(
+                                    question=str(targs.get("question") or ""),
+                                    context=str(targs.get("context") or ""),
+                                    turn_id=turn_id,
+                                    profile=expert_mgr.profile,
+                                    is_cf_guest=is_cf_guest,
+                                    silent=duflex.get("role") == "observer",
+                                    call_id=cid,
+                                )
+                                print(
+                                    f"[expert.dispatch] id={job.call_id} status={job.status} "
+                                    f"gen={job.session_gen} turn={job.turn_id} profile={job.profile} q={job.question[:120]!r}",
+                                    flush=True,
+                                )
+                                await send_json({
+                                    "type": "tool.call",
+                                    "id": job.call_id,
+                                    "name": tname,
+                                    "arguments": {"question": job.question, "context": job.context},
+                                    "silent": job.silent,
+                                    "async": True,
+                                    "status": job.status,
+                                    "profile": job.profile,
+                                    "turn_id": job.turn_id,
+                                    "session_gen": job.session_gen,
+                                })
+                                if job.status in ("failed", "busy", "duplicate"):
+                                    await send_json({
+                                        "type": "tool.result",
+                                        "id": job.call_id,
+                                        "name": tname,
+                                        "result": job.result,
+                                        "silent": job.silent,
+                                        "spoken": False,
+                                        "profile": job.profile,
+                                        "turn_id": job.turn_id,
+                                        "session_gen": job.session_gen,
+                                    })
+                                    if job.status == "busy":
+                                        sync_tool_queue.append(
+                                            "[Expert busy] Briefly let the user know the expert is busy with another question right now."
+                                        )
+                                else:
+                                    await send_json({"type": "expert.status", "expert": expert_mgr.pending_summary()})
+                                    # Resume conversation immediately — never park UI in tool_call.
+                                    await send_json({"type": "state", "state": "listening"})
+                                continue
+
                             await send_json({"type": "state", "state": "tool_call"})
                             await send_json({
                                 "type": "tool.call",
@@ -598,7 +832,7 @@ def mount_faf_live(
                                 "name": tname,
                                 "result": t_res,
                             })
-                            pending_text_override = (
+                            sync_tool_queue.append(
                                 f"[Tool {tname} result: {json.dumps(t_res)[:600]}] "
                                 "Share this result concisely with the user in 1-2 natural spoken sentences."
                             )
@@ -608,11 +842,15 @@ def mount_faf_live(
                         if rem:
                             await send_json({"type": "transcript.delta", "role": "assistant", "text": rem, "reasoning": False})
                         turn_tools_fired.clear()
+                        turn_id += 1
                         await send_json({"type": "transcript.done", "role": "assistant", "text": "", "ttft_ms": tim.get("total_ms"), "tok_s": None})
                         await send_json({"type": "state", "state": "listening"})
             except Exception as exc:
                 await send_json({"type": "error", "message": f"Duplex step error: {exc}"})
                 await send_json({"type": "state", "state": "listening"})
+            finally:
+                last_step_end_mono = time.monotonic()
+                await _maybe_drain_expert_without_mic()
 
         async def run_chat_turn(user_text: str, has_frame: bool) -> None:
             t0 = time.monotonic()
@@ -784,6 +1022,14 @@ def mount_faf_live(
                 elif mtype == "audio.diag":
                     print(f"[audio.diag] {json.dumps(msg)[:360]}", flush=True)
                 elif mtype == "session.start":
+                    expert_mgr.invalidate_generation(reason="session_reset")
+                    typed_queue.clear()
+                    sync_tool_queue.clear()
+                    turn_id = 0
+                    quiet_chunks = 0
+                    last_user_speech_mono = 0.0
+                    server_playback_end_mono = 0.0
+                    client_playing = False
                     if msg.get("voice_id") and _resolve_voice_file(str(msg["voice_id"])):
                         active_voice = str(msg["voice_id"])
                     if isinstance(msg.get("duflex"), dict):
@@ -807,15 +1053,38 @@ def mount_faf_live(
                             duplex_active = True
                         finally:
                             duplex_starting = False
-                        print(f"[ws] session.start voice={active_voice} video={bool(msg.get('video_enabled'))} buffered={len(pcm_buf)}B", flush=True)
+                        print(f"[ws] session.start gen={expert_mgr.session_gen} profile={expert_mgr.profile} voice={active_voice} video={bool(msg.get('video_enabled'))} buffered={len(pcm_buf)}B", flush=True)
                         # Immediately process if a full 1s chunk already arrived during session startup
                         if duplex_active and len(pcm_buf) >= 32000 and (duplex_step_task is None or duplex_step_task.done()):
                             chunk = bytes(pcm_buf[:32000])
                             del pcm_buf[:32000]
-                            jpeg = latest_frame_jpeg if (latest_frame_ts and (time.time() - latest_frame_ts) < 2.5) else None
-                            duplex_step_task = asyncio.create_task(run_duplex_step(chunk, jpeg, None))
+                            _launch_duplex_step(chunk, is_real_mic=True)
                     await emit_status()
                     await send_json({"type": "state", "state": "listening"})
+                elif mtype == "expert.cancel":
+                    cid = str(msg.get("id") or "").strip()
+                    if cid:
+                        ok = expert_mgr.cancel_call(cid, reason="user_cancel")
+                        await send_json({"type": "expert.cancelled", "id": cid, "ok": ok, "expert": expert_mgr.pending_summary()})
+                    else:
+                        n = expert_mgr.invalidate_generation(reason="user_cancel_all")
+                        await send_json({"type": "expert.cancelled", "id": "*", "count": n, "expert": expert_mgr.pending_summary()})
+                elif mtype == "playback.state":
+                    client_playing = bool(msg.get("playing", False))
+                    rem_ms = msg.get("remaining_ms")
+                    if not client_playing:
+                        server_playback_end_mono = 0.0
+                        await _maybe_drain_expert_without_mic()
+                    elif isinstance(rem_ms, (int, float)) and rem_ms > 0:
+                        server_playback_end_mono = max(server_playback_end_mono, time.monotonic() + (float(rem_ms) / 1000.0))
+                elif mtype == "mic.state":
+                    if "muted" in msg:
+                        client_mic_muted = bool(msg["muted"])
+                    if "paused" in msg:
+                        client_paused = bool(msg["paused"])
+                    if "output_muted" in msg:
+                        client_output_muted = bool(msg["output_muted"])
+                    await _maybe_drain_expert_without_mic()
                 elif mtype == "voice.select":
                     vid = str(msg.get("voice_id", ""))
                     vp = _resolve_voice_file(vid)
@@ -836,7 +1105,12 @@ def mount_faf_live(
                         role = msg["duflex"].get("role")
                         if role in DEFAULT_SYSTEM_PROMPTS and not msg["duflex"].get("system_prompt"):
                             msg["duflex"]["system_prompt"] = DEFAULT_SYSTEM_PROMPTS[role]
+                        old_prof = expert_mgr.profile
                         duflex.update(msg["duflex"])
+                        new_prof = str(msg["duflex"].get("profile") or old_prof).strip()
+                        if new_prof != old_prof:
+                            expert_mgr.invalidate_generation(reason="profile_switch", new_profile=new_prof)
+                            await send_json({"type": "expert.status", "expert": expert_mgr.pending_summary()})
                         await send_json({"type": "duflex.updated", "duflex": duflex})
                 elif mtype == "frame.jpeg":
                     telemetry["frames_received"] += 1
@@ -864,22 +1138,22 @@ def mount_faf_live(
                         if duplex_active and len(pcm_buf) >= 32000 and (duplex_step_task is None or duplex_step_task.done()):
                             chunk = bytes(pcm_buf[:32000])
                             del pcm_buf[:32000]
-                            jpeg = latest_frame_jpeg if (latest_frame_ts and (time.time() - latest_frame_ts) < 2.5) else None
-                            txt_ov = pending_text_override
-                            pending_text_override = None
-                            duplex_step_task = asyncio.create_task(run_duplex_step(chunk, jpeg, txt_ov))
+                            _launch_duplex_step(chunk, is_real_mic=True)
                 elif mtype == "user.utterance":
                     text = str(msg.get("text") or "").strip()
                     if not text:
                         continue
                     if duplex_active and duplex_engine:
+                        turn_id += 1
                         await send_json({"type": "transcript.done", "role": "user", "text": text})
-                        pending_text_override = text
+                        typed_queue.append(text)
                         if duplex_step_task is None or duplex_step_task.done():
-                            silent_1s = bytes(32000)
-                            jpeg = latest_frame_jpeg if (latest_frame_ts and (time.time() - latest_frame_ts) < 2.5) else None
-                            pending_text_override = None
-                            duplex_step_task = asyncio.create_task(run_duplex_step(silent_1s, jpeg, text))
+                            if len(pcm_buf) >= 32000:
+                                chunk = bytes(pcm_buf[:32000])
+                                del pcm_buf[:32000]
+                                _launch_duplex_step(chunk, is_real_mic=True)
+                            else:
+                                _launch_duplex_step(bytes(32000), is_real_mic=False)
                         continue
                     if active_task and not active_task.done():
                         active_task.cancel()
@@ -887,7 +1161,11 @@ def mount_faf_live(
                     await send_json({"type": "transcript.done", "role": "user", "text": text})
                     active_task = asyncio.create_task(run_chat_turn(text, has_frame))
                 elif mtype == "barge_in":
+                    # Normal interruption leaves valid in-flight expert work alive; just reset speech/playback gate.
                     tag_filter.reset()
+                    server_playback_end_mono = 0.0
+                    client_playing = False
+                    turn_id += 1
                     if duplex_active and duplex_engine:
                         duplex_engine.barge_in()
                     if active_task and not active_task.done():
@@ -896,6 +1174,11 @@ def mount_faf_live(
                         await send_json({"type": "state", "state": "listening", "reason": "barge_in"})
                 elif mtype == "session.stop":
                     tag_filter.reset()
+                    expert_mgr.invalidate_generation(reason="session_stop")
+                    typed_queue.clear()
+                    sync_tool_queue.clear()
+                    server_playback_end_mono = 0.0
+                    client_playing = False
                     if duplex_active and duplex_engine:
                         duplex_active = False
                         pcm_buf.clear()
@@ -903,9 +1186,11 @@ def mount_faf_live(
                     if active_task and not active_task.done():
                         active_task.cancel()
                     history.clear()
+                    await send_json({"type": "expert.status", "expert": expert_mgr.pending_summary()})
                     await send_json({"type": "state", "state": "idle"})
         except (WebSocketDisconnect, RuntimeError):
             ws_closed = True
+            await expert_mgr.aclose()
             if duplex_active and duplex_engine:
                 await asyncio.to_thread(duplex_engine.stop_session)
             if active_task and not active_task.done():
@@ -913,5 +1198,6 @@ def mount_faf_live(
             return
         finally:
             ws_closed = True
+            await expert_mgr.aclose()
 
     app.include_router(router)

@@ -109,6 +109,21 @@ html, body {
   color: #ffffff;
 }
 
+.host-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(203, 160, 245, 0.35);
+  background: rgba(203, 160, 245, 0.14);
+  color: #efe4ff;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
 .status-chip {
   display: inline-flex;
   align-items: center;
@@ -585,7 +600,7 @@ body[data-state="tool_call"] .vbar {
   pointer-events: none;
 }
 
-.tool-toast, .timer-toast {
+.tool-toast, .timer-toast, .expert-toast {
   padding: 7px 14px;
   border-radius: 999px;
   background: rgba(167, 139, 250, 0.18);
@@ -596,6 +611,38 @@ body[data-state="tool_call"] .vbar {
   font-weight: 500;
   color: #f0eaff;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+.expert-toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  pointer-events: auto;
+  background: rgba(244, 132, 170, 0.16);
+  border-color: rgba(244, 132, 170, 0.42);
+}
+.expert-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--accent-rose);
+  box-shadow: 0 0 8px rgba(244, 132, 170, 0.9);
+  animation: pulseDot 1.1s ease-in-out infinite;
+}
+@keyframes pulseDot {
+  0%, 100% { opacity: 0.45; transform: scale(0.9); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
+.expert-cancel-btn {
+  border: none;
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  line-height: 1;
+  font-size: 13px;
+  cursor: pointer;
+  padding: 0;
 }
 .timer-toast {
   background: rgba(37, 117, 255, 0.22);
@@ -1154,6 +1201,21 @@ textarea:focus { border-color: rgba(88, 204, 255, 0.5); }
   .ctrl-pill { min-width: 58px; height: 52px; padding: 0 14px; }
   .start-live-btn { height: 52px; padding: 0 24px; font-size: 14.5px; }
   .controls-row { gap: 8px; }
-  .status-chip { display: none; }
+  .host-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(203, 160, 245, 0.35);
+  background: rgba(203, 160, 245, 0.14);
+  color: #efe4ff;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.status-chip { display: none; }
   .glass-pill span:last-child { max-width: 88px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 }

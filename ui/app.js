@@ -59,6 +59,10 @@
     body: document.body,
     statusPill: $("statusPill"),
     statusText: $("statusText"),
+    hostProfileBadge: $("hostProfileBadge"),
+    expertToast: $("expertToast"),
+    expertToastText: $("expertToastText"),
+    expertCancelBtn: $("expertCancelBtn"),
     avatarBtn: $("avatarBtn"),
     avatarBtnLabel: $("avatarBtnLabel"),
     avatarGrid: $("avatarGrid"),
@@ -162,8 +166,34 @@
     el.stateSub.textContent = state.paused ? "Tap play to resume" : s;
   }
 
+  function updateExpertUI(exp) {
+    if (!el.expertToast) return;
+    const active = Number(exp?.active || 0);
+    const queued = Number(exp?.queued || 0);
+    if (active + queued > 0) {
+      el.expertToast.hidden = false;
+      el.expertToastText.textContent = queued > 0 ? `Expert working (${active} + ${queued} queued)` : "Expert working…";
+      el.expertCancelBtn.dataset.callId = exp?.items?.[0]?.id || "";
+    } else {
+      el.expertToast.hidden = true;
+      el.expertCancelBtn.dataset.callId = "";
+    }
+  }
+  if (el.expertCancelBtn) {
+    el.expertCancelBtn.addEventListener("click", () => {
+      wsSend({ type: "expert.cancel", id: el.expertCancelBtn.dataset.callId || "" });
+    });
+  }
+
   function updateStatusUI(st) {
     state.lastStatus = st;
+    if (el.hostProfileBadge && (st.host_label || st.assistant_profile)) {
+      const lbl = [st.host_label, st.assistant_profile].filter(Boolean).join(" · ");
+      el.hostProfileBadge.textContent = lbl;
+      el.hostProfileBadge.hidden = !lbl;
+      document.title = `faf live — ${lbl}`;
+    }
+    if (st.expert) updateExpertUI(st.expert);
     if (st.backend_online) {
       el.statusPill.classList.add("is-online");
       const speed = st.telemetry?.last_tok_s ? ` · ${st.telemetry.last_tok_s} tok/s` : "";
@@ -173,7 +203,7 @@
       el.statusText.textContent = "Standby";
     }
     el.telMode.textContent = st.mode || "preview";
-    el.telModel.textContent = st.model_id || "Waiting for model";
+    el.telModel.textContent = st.expert_model ? `${st.model_id || "omni"} / ${st.expert_model}` : (st.model_id || "Waiting for model");
     if (st.telemetry) {
       el.telTtft.textContent = st.telemetry.last_ttft_ms != null ? `${st.telemetry.last_ttft_ms} ms` : "—";
       el.telToks.textContent = st.telemetry.last_tok_s != null ? `${st.telemetry.last_tok_s} tok/s` : "—";
@@ -428,9 +458,13 @@
           speakFallback(msg.text);
         }
       }
+    } else if (msg.type === "expert.status" || msg.type === "expert.cancelled") {
+      if (msg.expert) updateExpertUI(msg.expert);
+      if (msg.type === "expert.cancelled") appendTranscript("tool", `✕ expert cancelled (${msg.id || "*"})`);
     } else if (msg.type === "tool.call") {
-      appendTranscript("tool", `⚙ ${msg.name}(${JSON.stringify(msg.arguments || {})})`);
-      flashToolToast(`Tool · ${msg.name}`);
+      const tag = msg.async ? ` [async:${msg.status || "queued"}]` : "";
+      appendTranscript("tool", `⚙ ${msg.name}${tag}(${JSON.stringify(msg.arguments || {})})`);
+      if (!msg.async) flashToolToast(`Tool · ${msg.name}`);
     } else if (msg.type === "tool.result") {
       appendTranscript("tool", `✓ ${msg.name} → ${JSON.stringify(msg.result)}`);
       if (msg.result?.client_action === "start_timer") {
@@ -494,9 +528,16 @@
     const at = contiguous ? state.playbackEnd : now + 0.10;
     src.start(at);
     state.playbackEnd = at + ab.duration;
+    const wasIdle = state.activeSources.length === 0;
     state.activeSources.push(src);
+    if (wasIdle) {
+      wsSend({ type: "playback.state", playing: true, remaining_ms: Math.round((state.playbackEnd - now) * 1000) });
+    }
     src.onended = () => {
       state.activeSources = state.activeSources.filter((s) => s !== src);
+      if (state.activeSources.length === 0) {
+        wsSend({ type: "playback.state", playing: false, remaining_ms: 0 });
+      }
     };
   }
 
@@ -506,6 +547,7 @@
     }
     state.activeSources = [];
     state.playbackEnd = 0;
+    wsSend({ type: "playback.state", playing: false, remaining_ms: 0 });
     if (avatarCtrl) avatarCtrl.clearFrames();
   }
 
@@ -952,12 +994,14 @@
   });
   el.micBtn.addEventListener("click", () => {
     state.micMuted = !state.micMuted;
+    wsSend({ type: "mic.state", muted: state.micMuted, paused: state.paused });
     syncControlButtons();
     setCallState(state.callState);
   });
   el.pauseBtn.addEventListener("click", () => {
     state.paused = !state.paused;
     if (state.paused) stopSpeech();
+    wsSend({ type: "mic.state", muted: state.micMuted, paused: state.paused });
     syncControlButtons();
     setCallState(state.callState);
   });

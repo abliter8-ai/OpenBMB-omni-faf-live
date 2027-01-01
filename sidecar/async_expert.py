@@ -1,0 +1,466 @@
+"""Bounded asynchronous ask_expert coordinator for faf live duplex mode.
+
+Design invariants:
+  - Never blocks the duplex loop or microphone admission.
+  - Host-wide admission bound: default max_active=1, max_queued=1 (per process/host).
+  - Per-session deduplication for identical pending (question, context) requests.
+  - Worker tasks NEVER write to the WebSocket or call DuplexEngine directly; they
+    enqueue completion records onto the owning session's delivery queue.
+  - Only the live loop drains delivery records at a safe pause (user not speaking,
+    playback idle, no typed text waiting, not inside a streaming tool tag).
+  - Normal turn changes & barge-in leave valid expert calls alive.
+  - Explicit cancel, disconnect, session reset, and profile switch invalidate calls
+    and discard any late results (guarded by session_id + session_gen + delivered_ids).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable
+
+
+def _norm_text(val: str) -> str:
+    return " ".join((val or "").strip().lower().split())
+
+
+@dataclass
+class ExpertJob:
+    call_id: str
+    session_id: str
+    session_gen: int
+    turn_id: int
+    profile: str
+    question: str
+    context: str
+    dedup_key: str
+    is_cf_guest: bool
+    silent: bool
+    submitted_at: float
+    deadline_s: float
+    started_at: float | None = None
+    finished_at: float | None = None
+    delivered_at: float | None = None
+    cancelled: bool = False
+    cancel_reason: str = ""
+    status: str = "queued"  # queued | running | completed | failed | timeout | cancelled | busy | duplicate
+    result: dict[str, Any] = field(default_factory=dict)
+    task: asyncio.Task[None] | None = None
+
+    def timings_dict(self) -> dict[str, Any]:
+        q_ms = None
+        inf_ms = None
+        cts_ms = None
+        tot_ms = None
+        if self.started_at is not None:
+            q_ms = round((self.started_at - self.submitted_at) * 1000.0, 1)
+        if self.started_at is not None and self.finished_at is not None:
+            inf_ms = round((self.finished_at - self.started_at) * 1000.0, 1)
+        if self.finished_at is not None and self.delivered_at is not None:
+            cts_ms = round((self.delivered_at - self.finished_at) * 1000.0, 1)
+        end_ref = self.delivered_at or self.finished_at
+        if end_ref is not None:
+            tot_ms = round((end_ref - self.submitted_at) * 1000.0, 1)
+        return {
+            "submitted_at": round(self.submitted_at, 4),
+            "started_at": round(self.started_at, 4) if self.started_at is not None else None,
+            "finished_at": round(self.finished_at, 4) if self.finished_at is not None else None,
+            "delivered_at": round(self.delivered_at, 4) if self.delivered_at is not None else None,
+            "queue_ms": q_ms,
+            "inference_ms": inf_ms,
+            "completion_to_speech_ms": cts_ms,
+            "total_ms": tot_ms,
+        }
+
+    def public_meta(self) -> dict[str, Any]:
+        return {
+            "id": self.call_id,
+            "session_id": self.session_id,
+            "session_gen": self.session_gen,
+            "turn_id": self.turn_id,
+            "profile": self.profile,
+            "question": self.question,
+            "context": self.context,
+            "status": self.status,
+            "silent": self.silent,
+            "async": True,
+        }
+
+
+class HostExpertLimiter:
+    """Process/host-wide bound: at most `max_active` running and `max_queued` waiting."""
+
+    def __init__(self, max_active: int = 1, max_queued: int = 1) -> None:
+        self.max_active = max(1, int(max_active))
+        self.max_queued = max(0, int(max_queued))
+        self._active: int = 0
+        self._waiters: deque[asyncio.Future[None]] = deque()
+        self._lock = asyncio.Lock()
+
+    @property
+    def active_count(self) -> int:
+        return self._active
+
+    @property
+    def queued_count(self) -> int:
+        return len(self._waiters)
+
+    def try_reserve(self) -> tuple[str, asyncio.Future[None] | None]:
+        """Synchronously reserve an active slot or queue ticket without awaiting."""
+        if self._active < self.max_active:
+            self._active += 1
+            return "active", None
+        if len(self._waiters) < self.max_queued:
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[None] = loop.create_future()
+            self._waiters.append(fut)
+            return "queued", fut
+        return "busy", None
+
+    def cancel_queued(self, fut: asyncio.Future[None] | None) -> None:
+        if fut is None:
+            return
+        try:
+            self._waiters.remove(fut)
+        except ValueError:
+            pass
+        if not fut.done():
+            fut.cancel()
+
+    def release_active(self) -> None:
+        while self._waiters:
+            nxt = self._waiters.popleft()
+            if not nxt.done():
+                # Hand the active slot directly to the queued waiter (keeps _active unchanged).
+                nxt.set_result(None)
+                return
+        self._active = max(0, self._active - 1)
+
+
+# Single host-wide limiter shared across all WS sessions in this sidecar process.
+GLOBAL_EXPERT_LIMITER = HostExpertLimiter(
+    max_active=int(os.environ.get("FAF_EXPERT_MAX_ACTIVE", "1") or "1"),
+    max_queued=int(os.environ.get("FAF_EXPERT_MAX_QUEUED", "1") or "1"),
+)
+
+
+class AsyncExpertSessionManager:
+    """Owns async ask_expert jobs and completion deliveries for one WS session."""
+
+    def __init__(
+        self,
+        *,
+        session_id: str | None = None,
+        limiter: HostExpertLimiter | None = None,
+        execute_fn: Callable[[ExpertJob], Awaitable[dict[str, Any]]],
+        on_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        timeout_s: float | None = None,
+        test_delay_s: float | None = None,
+    ) -> None:
+        self.session_id = session_id or f"sess_{uuid.uuid4().hex[:10]}"
+        self.limiter = limiter or GLOBAL_EXPERT_LIMITER
+        self._execute_fn = execute_fn
+        self._on_event = on_event
+        self.timeout_s = float(
+            timeout_s if timeout_s is not None else (os.environ.get("FAF_EXPERT_TIMEOUT_S", "45") or "45")
+        )
+        self.test_delay_s = float(
+            test_delay_s if test_delay_s is not None else (os.environ.get("FAF_TEST_EXPERT_DELAY_S", "0") or "0")
+        )
+        self.session_gen: int = 1
+        self.profile: str = os.environ.get("FAF_ASSISTANT_PROFILE", "").strip() or os.environ.get("FAF_EXPERT_MODEL", "default").strip()
+        self._jobs: dict[str, ExpertJob] = {}
+        self._wait_futs: dict[str, asyncio.Future[None]] = {}
+        self._pending_dedup: dict[str, str] = {}
+        self._ready_queue: deque[ExpertJob] = deque()
+        self._delivered_ids: set[str] = set()
+        self._closed: bool = False
+
+    def pending_summary(self) -> dict[str, Any]:
+        active = 0
+        queued = 0
+        items: list[dict[str, Any]] = []
+        for job in self._jobs.values():
+            if job.session_gen != self.session_gen or job.cancelled:
+                continue
+            if job.status in ("running", "queued"):
+                if job.status == "running":
+                    active += 1
+                else:
+                    queued += 1
+                items.append({
+                    "id": job.call_id,
+                    "status": job.status,
+                    "question": job.question[:100],
+                    "turn_id": job.turn_id,
+                })
+        return {
+            "active": active,
+            "queued": queued,
+            "host_active": self.limiter.active_count,
+            "host_queued": self.limiter.queued_count,
+            "pending_deliveries": len(self._ready_queue),
+            "items": items,
+        }
+
+    def has_ready_delivery(self) -> bool:
+        while self._ready_queue:
+            top = self._ready_queue[0]
+            if not self._is_deliverable(top):
+                self._ready_queue.popleft()
+                continue
+            return True
+        return False
+
+    def _is_deliverable(self, job: ExpertJob) -> bool:
+        return (
+            not self._closed
+            and not job.cancelled
+            and job.session_id == self.session_id
+            and job.session_gen == self.session_gen
+            and job.profile == self.profile
+            and job.call_id not in self._delivered_ids
+        )
+
+    def submit(
+        self,
+        *,
+        question: str,
+        context: str = "",
+        turn_id: int = 0,
+        profile: str | None = None,
+        is_cf_guest: bool = False,
+        silent: bool = False,
+        call_id: str | None = None,
+    ) -> ExpertJob:
+        """Queue an ask_expert call synchronously without awaiting inference or slots."""
+        q = (question or "").strip()
+        ctx = (context or "").strip()
+        prof = (profile or self.profile).strip() or "default"
+        self.profile = prof
+        cid = call_id or f"exp_{uuid.uuid4().hex[:10]}"
+        now = time.monotonic()
+        dedup_key = f"{self.session_gen}|{prof}|{_norm_text(q)}|{_norm_text(ctx)}"
+
+        # Validation errors fail immediately without consuming a slot.
+        if not q:
+            job = ExpertJob(
+                call_id=cid, session_id=self.session_id, session_gen=self.session_gen,
+                turn_id=turn_id, profile=prof, question=q, context=ctx, dedup_key=dedup_key,
+                is_cf_guest=is_cf_guest, silent=silent, submitted_at=now, deadline_s=self.timeout_s,
+                finished_at=now, status="failed",
+                result={"ok": False, "error": "question is required", "status": "failed"},
+            )
+            return job
+
+        # Deduplicate identical pending requests within this session generation.
+        existing_id = self._pending_dedup.get(dedup_key)
+        if existing_id and existing_id in self._jobs:
+            ex = self._jobs[existing_id]
+            if not ex.cancelled and ex.status in ("queued", "running") and ex.session_gen == self.session_gen:
+                dup = ExpertJob(
+                    call_id=cid, session_id=self.session_id, session_gen=self.session_gen,
+                    turn_id=turn_id, profile=prof, question=q, context=ctx, dedup_key=dedup_key,
+                    is_cf_guest=is_cf_guest, silent=silent, submitted_at=now, deadline_s=self.timeout_s,
+                    finished_at=now, status="duplicate",
+                    result={
+                        "ok": True,
+                        "status": "duplicate",
+                        "duplicate_of": ex.call_id,
+                        "message": "That exact question is already in progress with the expert.",
+                    },
+                )
+                return dup
+
+        # Enforce host-wide bound (1 active + 1 queued).
+        slot_state, wait_fut = self.limiter.try_reserve()
+        if slot_state == "busy":
+            return ExpertJob(
+                call_id=cid, session_id=self.session_id, session_gen=self.session_gen,
+                turn_id=turn_id, profile=prof, question=q, context=ctx, dedup_key=dedup_key,
+                is_cf_guest=is_cf_guest, silent=silent, submitted_at=now, deadline_s=self.timeout_s,
+                finished_at=now, status="busy",
+                result={
+                    "ok": False,
+                    "status": "busy",
+                    "error": "The expert is busy with other requests right now (queue full). Please try again shortly.",
+                },
+            )
+
+        job = ExpertJob(
+            call_id=cid,
+            session_id=self.session_id,
+            session_gen=self.session_gen,
+            turn_id=turn_id,
+            profile=prof,
+            question=q,
+            context=ctx,
+            dedup_key=dedup_key,
+            is_cf_guest=is_cf_guest,
+            silent=silent,
+            submitted_at=now,
+            deadline_s=self.timeout_s,
+            status="queued" if wait_fut is not None else "running",
+        )
+        self._jobs[cid] = job
+        self._pending_dedup[dedup_key] = cid
+        if wait_fut is not None:
+            self._wait_futs[cid] = wait_fut
+        job.task = asyncio.create_task(self._run_job(job, wait_fut))
+        return job
+
+    async def _run_job(self, job: ExpertJob, wait_fut: asyncio.Future[None] | None) -> None:
+        acquired = wait_fut is None
+        try:
+            remaining = max(0.1, job.deadline_s - (time.monotonic() - job.submitted_at))
+            if wait_fut is not None:
+                await asyncio.wait_for(asyncio.shield(wait_fut), timeout=remaining)
+                acquired = True
+                self._wait_futs.pop(job.call_id, None)
+            if job.cancelled or job.session_gen != self.session_gen or self._closed:
+                job.status = "cancelled"
+                return
+            job.started_at = time.monotonic()
+            job.status = "running"
+            if self._on_event:
+                await self._on_event({"type": "expert.status", "expert": self.pending_summary()})
+
+            remaining = max(0.1, job.deadline_s - (time.monotonic() - job.submitted_at))
+
+            async def _invoke() -> dict[str, Any]:
+                if self.test_delay_s > 0:
+                    await asyncio.sleep(self.test_delay_s)
+                return await self._execute_fn(job)
+
+            raw_res = await asyncio.wait_for(_invoke(), timeout=remaining)
+            job.finished_at = time.monotonic()
+            if job.cancelled or job.session_gen != self.session_gen or self._closed:
+                job.status = "cancelled"
+                return
+            if not isinstance(raw_res, dict):
+                raw_res = {"ok": False, "error": "Expert returned malformed response"}
+            if raw_res.get("error"):
+                job.status = "failed"
+                job.result = {**raw_res, "ok": False, "status": "failed"}
+            else:
+                ans = str(raw_res.get("answer") or "").strip()
+                if not ans:
+                    job.status = "failed"
+                    job.result = {"ok": False, "status": "empty", "error": "Expert returned an empty answer."}
+                else:
+                    job.status = "completed"
+                    job.result = {**raw_res, "ok": True, "status": "completed", "answer": ans[:1500]}
+        except asyncio.TimeoutError:
+            job.finished_at = time.monotonic()
+            if not job.cancelled:
+                job.status = "timeout"
+                job.result = {
+                    "ok": False,
+                    "status": "timeout",
+                    "error": f"Expert timed out after {job.deadline_s:.0f}s.",
+                }
+        except asyncio.CancelledError:
+            job.finished_at = time.monotonic()
+            job.status = "cancelled"
+            if not job.cancelled:
+                job.cancelled = True
+                job.cancel_reason = job.cancel_reason or "cancelled"
+            raise
+        except Exception as exc:
+            job.finished_at = time.monotonic()
+            if not job.cancelled:
+                job.status = "failed"
+                job.result = {"ok": False, "status": "failed", "error": f"Expert error: {exc}"}
+        finally:
+            if wait_fut is not None and not acquired:
+                self.limiter.cancel_queued(wait_fut)
+                self._wait_futs.pop(job.call_id, None)
+            if acquired:
+                self.limiter.release_active()
+            if self._pending_dedup.get(job.dedup_key) == job.call_id:
+                self._pending_dedup.pop(job.dedup_key, None)
+            if self._is_deliverable(job) and job.status in ("completed", "failed", "timeout"):
+                self._ready_queue.append(job)
+            if self._on_event and not self._closed:
+                try:
+                    await self._on_event({"type": "expert.status", "expert": self.pending_summary()})
+                except Exception:
+                    pass
+
+    def pop_next_delivery(self) -> ExpertJob | None:
+        """Called ONLY by the live loop at a safe pause; marks job delivered exactly once."""
+        while self._ready_queue:
+            job = self._ready_queue.popleft()
+            if not self._is_deliverable(job):
+                continue
+            self._delivered_ids.add(job.call_id)
+            job.delivered_at = time.monotonic()
+            return job
+        return None
+
+    def format_spoken_prompt(self, job: ExpertJob) -> str:
+        """Format the expert result safely as data for MiniCPM to speak once with topic context."""
+        q_short = job.question.replace("\n", " ").strip()[:160]
+        if job.status == "completed":
+            ans_short = str(job.result.get("answer") or "").replace("\n", " ").strip()[:700]
+            return (
+                f"[Expert answer ready for earlier question: {json.dumps(q_short)}]\n"
+                f"Expert result: {json.dumps(ans_short)}\n"
+                "Briefly tell the user this answer now in 1-2 natural spoken sentences, "
+                "explicitly naming what earlier question it answers."
+            )
+        err = str(job.result.get("error") or "The expert could not answer.").replace("\n", " ").strip()[:240]
+        return (
+            f"[Expert call {job.status} for earlier question: {json.dumps(q_short)}]\n"
+            f"Note: {json.dumps(err)}\n"
+            "Briefly let the user know in one short spoken sentence."
+        )
+
+    def cancel_call(self, call_id: str, reason: str = "user_cancel") -> bool:
+        job = self._jobs.get(call_id)
+        if not job or job.cancelled or job.call_id in self._delivered_ids:
+            return False
+        job.cancelled = True
+        job.cancel_reason = reason
+        job.status = "cancelled"
+        if self._pending_dedup.get(job.dedup_key) == job.call_id:
+            self._pending_dedup.pop(job.dedup_key, None)
+        wf = self._wait_futs.pop(call_id, None)
+        if wf is not None:
+            self.limiter.cancel_queued(wf)
+        if job.task and not job.task.done():
+            job.task.cancel()
+        return True
+
+    def invalidate_generation(self, *, reason: str = "session_reset", new_profile: str | None = None) -> int:
+        """Bump session generation, cancel all pending work, and discard queued deliveries."""
+        self.session_gen += 1
+        if new_profile is not None:
+            self.profile = new_profile.strip() or self.profile
+        cancelled_n = 0
+        for cid, job in list(self._jobs.items()):
+            if job.session_gen < self.session_gen and not job.cancelled and cid not in self._delivered_ids:
+                job.cancelled = True
+                job.cancel_reason = reason
+                if job.status in ("queued", "running"):
+                    job.status = "cancelled"
+                    cancelled_n += 1
+                wf = self._wait_futs.pop(cid, None)
+                if wf is not None:
+                    self.limiter.cancel_queued(wf)
+                if job.task and not job.task.done():
+                    job.task.cancel()
+        self._pending_dedup.clear()
+        self._ready_queue.clear()
+        return cancelled_n
+
+    async def aclose(self) -> None:
+        self._closed = True
+        self.invalidate_generation(reason="disconnect")
+        tasks = [j.task for j in self._jobs.values() if j.task and not j.task.done()]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)

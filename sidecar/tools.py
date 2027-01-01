@@ -744,6 +744,7 @@ class LiveToolRegistry:
             if expert_key:
                 headers["Authorization"] = f"Bearer {expert_key}"
             user_msg = f"{question}\n\nContext: {context}" if context else question
+            expert_max_tokens = int(os.environ.get("FAF_EXPERT_MAX_TOKENS", "320") or "320")
             try:
                 async with httpx.AsyncClient(timeout=45.0) as client:
                     r = await client.post(
@@ -756,7 +757,7 @@ class LiveToolRegistry:
                                 {"role": "user", "content": user_msg},
                             ],
                             "temperature": 0.2,
-                            "max_tokens": 320,
+                            "max_tokens": expert_max_tokens,
                         },
                     )
                     r.raise_for_status()
