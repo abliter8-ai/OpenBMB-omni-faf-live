@@ -50,6 +50,7 @@
     assistantBuf: "",
     activeTimerIv: null,
     lastStatus: null,
+    pendingDiag: null,
     framesSent: 0,
     audioSent: 0,
   };
@@ -188,10 +189,14 @@
   function updateStatusUI(st) {
     state.lastStatus = st;
     if (el.hostProfileBadge && (st.host_label || st.assistant_profile)) {
-      const lbl = [st.host_label, st.assistant_profile].filter(Boolean).join(" · ");
-      el.hostProfileBadge.textContent = lbl;
-      el.hostProfileBadge.hidden = !lbl;
-      document.title = `faf live — ${lbl}`;
+      const fullHost = String(st.host_label || "").trim();
+      const shortHost = fullHost.replace(/\s*\([^)]*\)\s*/g, "").trim() || fullHost;
+      const fullLbl = [fullHost, st.assistant_profile].filter(Boolean).join(" · ");
+      const shortLbl = [shortHost, st.assistant_profile].filter(Boolean).join(" · ");
+      el.hostProfileBadge.textContent = shortLbl;
+      el.hostProfileBadge.title = fullLbl;
+      el.hostProfileBadge.hidden = !shortLbl;
+      document.title = `faf live — ${fullLbl}`;
     }
     if (st.expert) updateExpertUI(st.expert);
     if (st.backend_online) {
@@ -591,9 +596,11 @@
   }
 
   async function startAudio() {
-    if (!navigator.mediaDevices?.getUserMedia) return;
-    if (navigator.audioSession && "type" in navigator.audioSession) {
-      try { navigator.audioSession.type = "play-and-record"; } catch (_) {}
+    if (!navigator.mediaDevices?.getUserMedia) {
+      state.micMuted = true;
+      syncControlButtons();
+      showFloatingCaption("Mic unavailable — open this HTTPS link in Safari or Chrome");
+      return;
     }
     let stream;
     try {
@@ -607,11 +614,45 @@
         },
       });
     } catch (err) {
-      console.error("[faf live] getUserMedia failed:", err);
-      state.micMuted = true;
-      syncControlButtons();
-      showFloatingCaption(`Mic error: ${err?.name || "Permission denied"}`);
-      return;
+      if (err?.name === "OverconstrainedError") {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } catch (err2) {
+          err = err2;
+        }
+      }
+      if (!stream) {
+        console.error("[faf live] getUserMedia failed:", err);
+        state.micMuted = true;
+        syncControlButtons();
+        const name = err?.name || "Permission denied";
+        if (name === "NotAllowedError") {
+          showFloatingCaption("Mic blocked — allow Microphone in Safari/site settings, or open outside an in-app browser");
+        } else {
+          showFloatingCaption(`Mic error: ${name}`);
+        }
+        const diag = {
+          type: "audio.diag",
+          event: "gum_error",
+          err_name: name,
+          err_msg: String(err?.message || "").slice(0, 80),
+          secure: !!window.isSecureContext,
+          audio_session: navigator.audioSession?.type || null,
+          ua: (navigator.userAgent || "").slice(0, 110),
+        };
+        if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+          wsSend(diag);
+        } else {
+          state.pendingDiag = diag;
+        }
+        return;
+      }
+    }
+
+    // Switch iOS WebKit audioSession only AFTER getUserMedia succeeds;
+    // setting play-and-record beforehand can trigger NotAllowedError without a prompt.
+    if (navigator.audioSession && "type" in navigator.audioSession) {
+      try { navigator.audioSession.type = "play-and-record"; } catch (_) {}
     }
 
     try {
@@ -809,6 +850,9 @@
       state.micStream.getTracks().forEach((t) => t.stop());
       state.micStream = null;
     }
+    if (navigator.audioSession && "type" in navigator.audioSession) {
+      try { navigator.audioSession.type = "auto"; } catch (_) {}
+    }
     state.analyser = null;
     state.energy = 0;
   }
@@ -954,6 +998,10 @@
       duflex: state.duflex,
       video_enabled: initialMedia !== "none",
     });
+    if (state.pendingDiag) {
+      wsSend(state.pendingDiag);
+      state.pendingDiag = null;
+    }
     await audioPromise;
     if (initialMedia !== "none") {
       await startVideo(initialMedia);
@@ -992,7 +1040,16 @@
     state.facingMode = state.facingMode === "environment" ? "user" : "environment";
     if (state.mediaMode === "camera") startVideo("camera");
   });
-  el.micBtn.addEventListener("click", () => {
+  el.micBtn.addEventListener("click", async () => {
+    if (!state.micStream && state.inCall && state.micMuted) {
+      state.micMuted = false;
+      syncControlButtons();
+      await startAudio();
+      wsSend({ type: "mic.state", muted: state.micMuted, paused: state.paused });
+      syncControlButtons();
+      setCallState(state.callState);
+      return;
+    }
     state.micMuted = !state.micMuted;
     wsSend({ type: "mic.state", muted: state.micMuted, paused: state.paused });
     syncControlButtons();

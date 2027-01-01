@@ -99,6 +99,7 @@ html, body {
   justify-content: center;
   width: 26px;
   height: 26px;
+  flex-shrink: 0;
   filter: drop-shadow(0 0 12px rgba(244, 132, 170, 0.45));
 }
 
@@ -107,6 +108,8 @@ html, body {
   font-weight: 600;
   letter-spacing: -0.03em;
   color: #ffffff;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .host-badge {
@@ -122,6 +125,10 @@ html, body {
   font-weight: 600;
   letter-spacing: 0.02em;
   white-space: nowrap;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 1;
 }
 
 .status-chip {
@@ -178,6 +185,7 @@ body[data-in-call="true"] .status-dot {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .glass-pill {
@@ -195,6 +203,7 @@ body[data-in-call="true"] .status-dot {
   font-family: inherit;
   font-size: 13px;
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
   transition: background 0.2s, border-color 0.2s, transform 0.18s var(--spring);
 }
@@ -573,6 +582,7 @@ body[data-state="tool_call"] .vbar {
   left: 50%;
   bottom: 24px;
   transform: translateX(-50%);
+  width: max-content;
   max-width: min(640px, calc(100% - 40px));
   padding: 12px 20px;
   border-radius: 20px;
@@ -1194,28 +1204,40 @@ textarea:focus { border-color: rgba(88, 204, 255, 0.5); }
   text-overflow: ellipsis;
 }
 
-@media (max-width: 560px) {
-  .topbar { padding: 12px 14px 8px; }
+@media (max-width: 640px) {
+  .topbar {
+    flex-wrap: wrap;
+    row-gap: 8px;
+    column-gap: 10px;
+    padding: 12px 14px 8px;
+  }
+  .brand-group {
+    width: 100%;
+  }
+  .host-badge {
+    margin-left: auto;
+    max-width: 60%;
+  }
+  .topbar-actions {
+    width: 100%;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+  .glass-pill {
+    height: 34px;
+    padding: 0 11px;
+    font-size: 12.5px;
+    gap: 6px;
+  }
+  .glass-icon {
+    width: 34px;
+    height: 34px;
+  }
   .stage { padding: 4px 12px 10px; }
   .viewfinder-wrap { border-radius: 26px; }
   .ctrl-pill { min-width: 58px; height: 52px; padding: 0 14px; }
   .start-live-btn { height: 52px; padding: 0 24px; font-size: 14.5px; }
   .controls-row { gap: 8px; }
-  .host-badge {
-  display: inline-flex;
-  align-items: center;
-  height: 24px;
-  padding: 0 9px;
-  border-radius: 999px;
-  border: 1px solid rgba(203, 160, 245, 0.35);
-  background: rgba(203, 160, 245, 0.14);
-  color: #efe4ff;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  white-space: nowrap;
-}
-
-.status-chip { display: none; }
-  .glass-pill span:last-child { max-width: 88px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .status-chip { display: none; }
+  .glass-pill span:last-child { max-width: 112px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 }
