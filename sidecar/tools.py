@@ -582,7 +582,7 @@ def build_duplex_tools_prompt(schemas: list[dict[str, Any]]) -> str:
     if not schemas:
         return ""
     lines = [
-        "\n\nAvailable live tools (emit the exact tag ONCE; do not narrate JSON)."
+        "\n\nLive tools (to use any tool, your very first token MUST be [[TOOL: — output the tag alone):"
     ]
     for s in schemas:
         fn = s.get("function") or {}
@@ -602,6 +602,17 @@ def build_duplex_tools_prompt(schemas: list[dict[str, Any]]) -> str:
             )
         else:
             lines.append(f"- {name}({', '.join(props)}): {desc} -> [[TOOL:{name} {{{args_hint}}}]]")
+    lines.append(
+        "\nExamples (first token is [[TOOL:, no text before it):\n"
+        'User: What is the weather in Dublin?\n'
+        'Assistant: [[TOOL:get_weather {"location": "Dublin"}]]\n'
+        'User: What time is it in London?\n'
+        'Assistant: [[TOOL:get_current_time {"timezone": "Europe/London"}]]\n'
+        'User: Set a 2 minute timer for tea.\n'
+        'Assistant: [[TOOL:set_timer {"seconds": 120, "label": "tea"}]]\n'
+        'User: Ask the expert how many 350 mm lengths fit into 2.4 m.\n'
+        'Assistant: [[TOOL:ask_expert {"question": "How many 350 mm lengths fit into 2.4 m?"}]]'
+    )
     return "\n".join(lines)
 
 
