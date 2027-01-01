@@ -786,23 +786,29 @@ class LiveToolRegistry:
                         },
                     ) as r:
                         r.raise_for_status()
-                        parts: list[str] = []
+                        ctype = (r.headers.get("content-type") or "").lower()
                         model_out = expert_model
-                        async for line in r.aiter_lines():
-                            if not line.startswith("data: "):
-                                continue
-                            payload = line[6:].strip()
-                            if payload == "[DONE]":
-                                break
-                            ev = json.loads(payload)
-                            if ev.get("model"):
-                                model_out = ev["model"]
-                            choices = ev.get("choices") or []
-                            if choices:
-                                txt = ((choices[0].get("delta") or {}).get("content") or "")
-                                if txt:
-                                    parts.append(txt)
-                        ans = "".join(parts).strip()
+                        if "text/event-stream" in ctype:
+                            parts: list[str] = []
+                            async for line in r.aiter_lines():
+                                if not line.startswith("data: "):
+                                    continue
+                                payload = line[6:].strip()
+                                if payload == "[DONE]":
+                                    break
+                                ev = json.loads(payload)
+                                if ev.get("model"):
+                                    model_out = ev["model"]
+                                choices = ev.get("choices") or []
+                                if choices:
+                                    txt = ((choices[0].get("delta") or {}).get("content") or "")
+                                    if txt:
+                                        parts.append(txt)
+                            ans = "".join(parts).strip()
+                        else:
+                            data = json.loads((await r.aread()).decode("utf-8"))
+                            model_out = data.get("model") or expert_model
+                            ans = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
                         return {"ok": True, "model": model_out, "answer": ans[:1500]}
             except asyncio.CancelledError:
                 raise

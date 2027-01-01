@@ -1199,7 +1199,8 @@ def mount_faf_live(
                     await send_json({"type": "transcript.done", "role": "user", "text": text})
                     active_task = asyncio.create_task(run_chat_turn(text, has_frame))
                 elif mtype == "barge_in":
-                    if duplex_active and duplex_engine and not _owns_voice():
+                    if duplex_engine and duplex_engine.ready and voice_owner["session_id"] not in (None, expert_mgr.session_id):
+                        await send_json({"type": "error", "code": "voice_busy", "message": "Cannot interrupt another caller's voice session."})
                         continue
                     # Normal interruption leaves valid in-flight expert work alive; just reset speech/playback gate.
                     tag_filter.reset()
@@ -1233,11 +1234,6 @@ def mount_faf_live(
                     await send_json({"type": "state", "state": "idle"})
         except (WebSocketDisconnect, RuntimeError):
             ws_closed = True
-            await expert_mgr.aclose()
-            if duplex_active and duplex_engine and _owns_voice():
-                duplex_active = False
-                voice_owner["session_id"] = None
-                await asyncio.to_thread(duplex_engine.stop_session)
             if active_task and not active_task.done():
                 active_task.cancel()
             return
@@ -1245,9 +1241,11 @@ def mount_faf_live(
             ws_closed = True
             await expert_mgr.aclose()
             if _owns_voice():
-                voice_owner["session_id"] = None
-                if duplex_active and duplex_engine:
-                    duplex_active = False
-                    await asyncio.to_thread(duplex_engine.stop_session)
+                try:
+                    if duplex_active and duplex_engine:
+                        duplex_active = False
+                        await asyncio.shield(asyncio.to_thread(duplex_engine.stop_session))
+                finally:
+                    voice_owner["session_id"] = None
 
     app.include_router(router)

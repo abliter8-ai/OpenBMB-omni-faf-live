@@ -175,9 +175,11 @@ async def test_cancellation_stress() -> None:
     assert lim.active_count == 0 and lim.queued_count == 0
 
 
-def test_single_voice_owner_isolation() -> None:
+async def test_single_voice_owner_isolation() -> None:
+    import socket
+    import uvicorn
+    import websockets
     from fastapi import FastAPI
-    from fastapi.testclient import TestClient
     import sidecar.live as live_mod
     import sidecar.duplex_engine as de_mod
 
@@ -225,41 +227,56 @@ def test_single_voice_owner_isolation() -> None:
         os.environ["MINICPMO_MODEL_DIR"] = str(mdir)
         app = FastAPI()
         live_mod.mount_faf_live(app, vdir, cdir, uidir, vocoder_backend_name="mock")
-        client = TestClient(app)
-        try:
-            with client.websocket_connect("/ws/live") as ws1:
-                ws1.receive_json(); ws1.receive_json()
-                ws1.send_json({"type": "session.start", "voice_id": "british-male"})
-                ws1.receive_json(); ws1.receive_json()
-                assert state_log == ["start:british-male.wav"]
 
-                with client.websocket_connect("/ws/live") as ws2:
-                    ws2.receive_json(); ws2.receive_json()
-                    ws2.send_json({"type": "session.start", "voice_id": "usmale"})
-                    err = ws2.receive_json()
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+        stask = asyncio.create_task(srv.serve())
+        for _ in range(50):
+            if srv.started:
+                break
+            await asyncio.sleep(0.02)
+        url = f"ws://127.0.0.1:{port}/ws/live"
+        try:
+            async with websockets.connect(url) as ws1:
+                await ws1.recv(); await ws1.recv()
+                await ws1.send(json.dumps({"type": "session.start", "voice_id": "british-male"}))
+                await ws1.recv(); await ws1.recv()
+                assert state_log == ["start:british-male.wav"], state_log
+
+                async with websockets.connect(url) as ws2:
+                    await ws2.recv(); await ws2.recv()
+                    await ws2.send(json.dumps({"type": "session.start", "voice_id": "usmale"}))
+                    err = json.loads(await ws2.recv())
                     assert err.get("type") == "error" and err.get("code") == "voice_busy", err
-                    ws2.send_json({"type": "voice.select", "voice_id": "usmale"})
-                    err2 = ws2.receive_json()
+                    await ws2.send(json.dumps({"type": "voice.select", "voice_id": "usmale"}))
+                    err2 = json.loads(await ws2.recv())
                     assert err2.get("code") == "voice_busy", err2
-                    ws2.send_json({"type": "barge_in"})
-                    ws2.send_json({"type": "session.stop"})
-                    ws2.receive_json(); ws2.receive_json()
+                    await ws2.send(json.dumps({"type": "barge_in"}))
+                    err3 = json.loads(await ws2.recv())
+                    assert err3.get("code") == "voice_busy", err3
+                    await ws2.send(json.dumps({"type": "session.stop"}))
+                    await ws2.recv(); await ws2.recv()
+                await asyncio.sleep(0.05)
                 # ws2 disconnected: MUST NOT have changed voice, interrupted, or stopped ws1!
                 assert state_log == ["start:british-male.wav"], state_log
 
-            # ws1 closed -> engine released
-            import time
             for _ in range(50):
                 if "stop" in state_log:
                     break
-                time.sleep(0.01)
+                await asyncio.sleep(0.01)
             assert "stop" in state_log, state_log
-            with client.websocket_connect("/ws/live") as ws3:
-                ws3.receive_json(); ws3.receive_json()
-                ws3.send_json({"type": "session.start", "voice_id": "usmale"})
-                ws3.receive_json(); ws3.receive_json()
+
+            async with websockets.connect(url) as ws3:
+                await ws3.recv(); await ws3.recv()
+                await ws3.send(json.dumps({"type": "session.start", "voice_id": "usmale"}))
+                await ws3.recv(); await ws3.recv()
                 assert "start:usmale.wav" in state_log, state_log
         finally:
+            srv.should_exit = True
+            await stask
             de_mod.MiniCPMODuplexEngine = orig_cls
 
 
@@ -272,7 +289,7 @@ async def main() -> None:
     print("PASS: test_double_release_never_allows_two_concurrent")
     await test_cancellation_stress()
     print("PASS: test_cancellation_stress")
-    test_single_voice_owner_isolation()
+    await test_single_voice_owner_isolation()
     print("PASS: test_single_voice_owner_isolation")
 
 
