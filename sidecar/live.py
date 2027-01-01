@@ -219,11 +219,15 @@ def mount_faf_live(
     router = APIRouter()
 
     from sidecar.async_expert import AsyncExpertSessionManager, ExpertJob
+    from sidecar.coop_ctrl import CoopControlPublisher
     from sidecar.tools import (
         LiveToolRegistry,
         StreamingToolTagFilter,
         build_duplex_tools_prompt,
     )
+
+    coop_ctrl = CoopControlPublisher()
+    coop_lead_bytes = int(os.environ.get("FAF_COOP_LEAD_BYTES", "25600") or "25600")
 
     tool_registry = LiveToolRegistry(data_dir=voices_dir.parent.parent / "data", probe_fn=_probe_backend)
 
@@ -734,6 +738,12 @@ def mount_faf_live(
                                     wf.writeframes(prev_f + pcm_chunk_bytes)
                     except Exception:
                         pass
+                coop_ctrl.publish(
+                    live_active=True,
+                    pending_audio_ms=len(pcm_buf) / 32.0,
+                    next_deadline_ms_from_now=1000.0,
+                    force=True,
+                )
                 res = await asyncio.to_thread(
                     duplex_engine.step_1s,
                     f32,
@@ -910,6 +920,12 @@ def mount_faf_live(
                 await send_json({"type": "state", "state": "listening"})
             finally:
                 last_step_end_mono = time.monotonic()
+                coop_ctrl.publish(
+                    live_active=(len(pcm_buf) >= coop_lead_bytes),
+                    pending_audio_ms=len(pcm_buf) / 32.0,
+                    next_deadline_ms_from_now=max(0.0, 1000.0 - (len(pcm_buf) / 32.0)),
+                    force=True,
+                )
                 await _maybe_drain_expert_without_mic()
 
         async def run_chat_turn(user_text: str, has_frame: bool) -> None:
@@ -1250,6 +1266,12 @@ def mount_faf_live(
                                 flush=True,
                             )
                         mic_stats["pending_samples"] = len(pcm_buf) // 2
+                        if duplex_active and coop_ctrl.enabled and len(pcm_buf) >= coop_lead_bytes:
+                            coop_ctrl.publish(
+                                live_active=True,
+                                pending_audio_ms=len(pcm_buf) / 32.0,
+                                next_deadline_ms_from_now=max(0.0, 1000.0 - (len(pcm_buf) / 32.0)),
+                            )
                         # 1.0 second of 16 kHz mono int16 = 32,000 bytes
                         if duplex_active and len(pcm_buf) >= 32000 and (duplex_step_task is None or duplex_step_task.done()):
                             chunk = _consume_pcm_bytes(32000)
@@ -1303,6 +1325,7 @@ def mount_faf_live(
                     client_playing = False
                     if duplex_active and duplex_engine and _owns_voice():
                         print(f"[duplex.mic.summary] {json.dumps(mic_stats)}", flush=True)
+                        coop_ctrl.publish(live_active=False, force=True)
                         duplex_active = False
                         pcm_buf.clear()
                         pcm_chunk_arrivals.clear()
@@ -1325,6 +1348,7 @@ def mount_faf_live(
                 try:
                     if duplex_active and duplex_engine:
                         print(f"[duplex.mic.summary] {json.dumps(mic_stats)}", flush=True)
+                        coop_ctrl.publish(live_active=False, force=True)
                         duplex_active = False
                         await asyncio.shield(asyncio.to_thread(duplex_engine.stop_session))
                 finally:
