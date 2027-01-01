@@ -51,6 +51,7 @@
     activeTimerIv: null,
     lastStatus: null,
     pendingDiag: null,
+    loggedFirstPcm24: false,
     framesSent: 0,
     audioSent: 0,
   };
@@ -498,14 +499,36 @@
 
   function playPcm24Base64(b64, sr) {
     if (!state.audioCtx) return;
+    if (state.audioCtx.state === "suspended" || state.audioCtx.state === "interrupted") {
+      state.audioCtx.resume().catch(() => {});
+    }
     const raw = atob(b64);
     const bytes = new Uint8Array(raw.length);
     for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
     const i16 = new Int16Array(bytes.buffer);
     const n = i16.length;
     if (!n) return;
+    let peak = 0;
     const f32 = new Float32Array(n);
-    for (let i = 0; i < n; i++) f32[i] = i16[i] / 32768;
+    for (let i = 0; i < n; i++) {
+      const v = i16[i] / 32768;
+      f32[i] = v;
+      const av = v < 0 ? -v : v;
+      if (av > peak) peak = av;
+    }
+    if (!state.loggedFirstPcm24) {
+      state.loggedFirstPcm24 = true;
+      wsSend({
+        type: "audio.diag",
+        event: "first_pcm24",
+        ctx_state: state.audioCtx.state,
+        sr: state.audioCtx.sampleRate,
+        in_sr: sr,
+        n,
+        peak: Number(peak.toFixed(4)),
+        audio_session: navigator.audioSession?.type || null,
+      });
+    }
 
     // Token2Wav's causal HiFT vocoder is phase-continuous across contiguous chunks:
     // ONLY apply a gentle 5ms fade-in when starting fresh after silence (never zero-clamp contiguous seams!)
@@ -583,7 +606,16 @@
           state.audioCtx = new AC();
         }
         state.audioCtx.onstatechange = () => {
-          if (state.inCall && !state.paused && (state.audioCtx?.state === "suspended" || state.audioCtx?.state === "interrupted")) {
+          const st = state.audioCtx?.state || "none";
+          if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+            wsSend({
+              type: "audio.diag",
+              event: "ctx_state",
+              ctx_state: st,
+              audio_session: navigator.audioSession?.type || null,
+            });
+          }
+          if (state.inCall && !state.paused && (st === "suspended" || st === "interrupted")) {
             state.audioCtx.resume().catch(() => {});
           }
         };
@@ -984,6 +1016,7 @@
     state.inCall = true;
     state.paused = false;
     state.micMuted = false;
+    state.loggedFirstPcm24 = false;
     el.body.dataset.inCall = "true";
     el.idleRow.hidden = true;
     el.callRow.hidden = false;
@@ -1276,7 +1309,7 @@
 
   async function initAvatarModule() {
     try {
-      const mod = await import("/static/avatar.js?v=8");
+      const mod = await import("/static/avatar.js?v=9");
       avatarCtrl = new mod.AvatarController({
         stageEl: el.avatarStage,
         robotCanvas: el.robotCanvas,
@@ -1287,6 +1320,7 @@
         badgeEl: el.avatarModeBadge,
         getCallState: () => state.callState,
         getAudioBands: getOutputBands,
+        onDiag: (d) => wsSend({ type: "audio.diag", ...d }),
       });
       window.addEventListener("resize", () => avatarCtrl.resize());
       renderAvatarPicker();

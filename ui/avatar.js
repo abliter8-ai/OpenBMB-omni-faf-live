@@ -229,6 +229,18 @@ export class AvatarController {
     this.waitingForFrames = false;
     this.stutterFallbackMs = 650;
     this.preloadedAvatars = new Set();
+    this._lastPlayRetry = 0;
+    this.onDiag = typeof opts.onDiag === "function" ? opts.onDiag : null;
+    for (const v of this.photoLoops) {
+      if (!v) continue;
+      v.muted = true;
+      v.defaultMuted = true;
+      v.playsInline = true;
+      v.setAttribute("muted", "");
+      v.setAttribute("playsinline", "");
+      v.setAttribute("webkit-playsinline", "");
+      v.setAttribute("autoplay", "");
+    }
 
     window.__bobAvatar = {
       setVisor: (patch) => {
@@ -418,9 +430,28 @@ export class AvatarController {
     const prevVid = this.photoLoops[this.activeLoopSlot];
     const url = `/static/avatars/loops/${this.avatarId}-${loopState}.mp4`;
 
+    const tryPlay = (v, label) => {
+      if (!v) return;
+      v.muted = true;
+      const p = v.play();
+      if (p && typeof p.catch === "function") {
+        p.catch((err) => {
+          console.warn("[faf live] avatar loop play blocked:", label, err?.name, err?.message);
+          if (this.onDiag) {
+            this.onDiag({
+              event: "avatar_play_err",
+              loop: label,
+              err_name: err?.name || "PlayError",
+              err_msg: String(err?.message || "").slice(0, 80),
+            });
+          }
+        });
+      }
+    };
+
     const activate = () => {
       if (seq !== this.loopReqSeq) return;
-      nextVid.play().catch(() => {});
+      tryPlay(nextVid, key);
       nextVid.classList.add("is-active");
       prevVid.classList.remove("is-active");
       this.activeLoopSlot = nextSlot;
@@ -430,6 +461,7 @@ export class AvatarController {
     };
 
     nextVid.oncanplay = null;
+    nextVid.onloadeddata = null;
     nextVid.onended = null;
     nextVid.loop = true;
     nextVid.onerror = () => {
@@ -438,14 +470,19 @@ export class AvatarController {
     if (nextVid.dataset.loopUrl !== url) {
       nextVid.dataset.loopUrl = url;
       nextVid.src = url;
-      nextVid.currentTime = 0;
-      nextVid.oncanplay = () => {
-        nextVid.oncanplay = null;
-        activate();
-      };
+      // Show and attempt play immediately (keeps iOS gesture activation when called from click)
       nextVid.load();
+      activate();
+      const onReady = () => {
+        if (seq !== this.loopReqSeq) return;
+        if (nextVid.paused) tryPlay(nextVid, key);
+      };
+      nextVid.onloadeddata = onReady;
+      nextVid.oncanplay = onReady;
     } else {
-      nextVid.currentTime = 0;
+      if (nextVid.readyState >= 1) {
+        try { nextVid.currentTime = 0; } catch (_) {}
+      }
       activate();
     }
   }
@@ -658,6 +695,14 @@ export class AvatarController {
       } else if (this.frameQueue.length === 0 && callState !== "speaking" && now - this.lastFrameDraw > 1200) {
         this.photoCanvas.style.opacity = "0";
         this.waitingForFrames = false;
+      }
+      if (now - this._lastPlayRetry > 1500) {
+        const av = this.photoLoops[this.activeLoopSlot];
+        if (av && av.classList.contains("is-active") && av.paused && av.readyState >= 2) {
+          this._lastPlayRetry = now;
+          av.muted = true;
+          av.play().catch(() => {});
+        }
       }
       this._syncLoopState(this.waitingForFrames && callState === "speaking" ? "thinking" : callState);
     }
