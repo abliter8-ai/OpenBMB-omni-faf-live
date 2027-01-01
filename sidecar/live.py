@@ -91,9 +91,9 @@ DEFAULT_SYSTEM_PROMPTS = {
         "direct, and conversational (1-3 sentences unless asked for detail). Avoid markdown "
         "lists or code blocks when speaking aloud. For explicit 'ask the expert' requests, "
         "multi-step arithmetic, unit conversions, engineering specs, cutting calculations, or "
-        "coding/debugging questions, do not guess — say briefly 'I will check that with the expert.' "
-        "and emit the ask_expert tool tag once, then keep answering visual and conversational "
-        "questions normally while the expert runs in the background."
+        "coding/debugging questions, do not guess — emit the ask_expert tool tag FIRST, then "
+        "say briefly 'I will check that with the expert.' and keep answering visual and "
+        "conversational questions normally while the expert runs in the background."
     ),
     "observer": (
         "You are a quiet, attentive live observer inside faf live. Stay terse and only speak when "
